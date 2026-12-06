@@ -1541,6 +1541,38 @@ test "cdp.target: several targets in one browser context" {
     try testing.expectEqual(0, b.node_registry.lookup_by_id.count());
 }
 
+test "cdp.target: resuming a popup leaves its blank opener waiting" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{});
+    try ctx.processMessage(.{ .id = 1, .method = "Target.setAutoAttach", .params = .{ .autoAttach = true, .waitForDebuggerOnStart = true } });
+    try ctx.processMessage(.{ .id = 2, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
+    const opener = try testing.firstTarget(bc);
+    const sid = opener.session_id.?;
+    const frame_id = opener.frame_id.?;
+    try ctx.processMessage(.{ .id = 3, .method = "Runtime.evaluate", .sessionId = sid, .params = .{
+        .expression = "window.open('about:blank', 'details'); void 0",
+    } });
+    try testing.expectEqual(2, bc.targets.items.len);
+    const popup_sid = bc.targets.items[1].session_id.?;
+
+    try ctx.processMessage(.{ .id = 4, .method = "Network.enable", .sessionId = sid });
+    try ctx.processMessage(.{ .id = 5, .method = "Page.navigate", .sessionId = sid, .params = .{
+        .url = "http://127.0.0.1:9582/src/browser/tests/cdp/dom2.html",
+    } });
+    try ctx.processMessage(.{ .id = 6, .method = "Runtime.runIfWaitingForDebugger", .sessionId = popup_sid });
+    var runner = opener.session.runner(.{});
+    _ = try runner.tickForFrame(frame_id, 20, .{ .until = .done });
+    try testing.expectEqual(0, (try sentEvents(&ctx, "Network.requestWillBeSent")).len);
+    try testing.expect((try sentResult(&ctx, 5)) == null);
+
+    try ctx.processMessage(.{ .id = 7, .method = "Runtime.runIfWaitingForDebugger", .sessionId = sid });
+    try runner.waitForFrame(frame_id, 2000, .{ .until = .done });
+    try testing.expectEqual(1, (try sentEvents(&ctx, "Network.requestWillBeSent")).len);
+    try testing.expect((try sentResult(&ctx, 5)) != null);
+}
+
 test "cdp.target: page-created popup is discoverable and closes independently" {
     var ctx = try testing.context();
     defer ctx.deinit();
