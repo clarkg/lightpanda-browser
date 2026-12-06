@@ -739,6 +739,9 @@ fn isPotentiallyTrustworthy(self: *const Frame) bool {
 }
 
 pub fn navigate(self: *Frame, request_url: [:0]const u8, opts: NavigateOpts) !void {
+    if (self == &self.page.frame and self.page.startup == .waiting_for_debugger) {
+        return self.deferNavigation(request_url, opts);
+    }
     lp.assert(self._load_state == .waiting, "frame.renavigate", .{});
     const session = self._session;
     self._load_state = .parsing;
@@ -889,6 +892,7 @@ pub fn navigate(self: *Frame, request_url: [:0]const u8, opts: NavigateOpts) !vo
             .loader_id = self._loader_id,
             .opts = .{
                 .cdp_id = opts.cdp_id,
+                .cdp_session_id = opts.cdp_session_id,
                 .reason = opts.reason,
                 .method = opts.method,
             },
@@ -928,6 +932,7 @@ pub fn navigate(self: *Frame, request_url: [:0]const u8, opts: NavigateOpts) !vo
 
     self._navigated_options = .{
         .cdp_id = opts.cdp_id,
+        .cdp_session_id = if (opts.cdp_session_id) |sid| try self.page_arena.dupe(u8, sid) else null,
         .reason = opts.reason,
         .method = opts.method,
         .body = if (opts.body) |b| try self.page_arena.dupe(u8, b) else null,
@@ -1025,6 +1030,41 @@ fn recordNavigateTelemetry(self: *Frame, tls: bool) void {
         .tls = tls,
         .context = context,
     } });
+}
+
+// The queue owns every value until resume, replacement, cancellation or close.
+pub fn deferNavigation(self: *Frame, request_url: [:0]const u8, opts: NavigateOpts) !void {
+    const arena = try self._session.getArena(.small, "deferNavigation");
+    errdefer arena.release();
+    var owned = opts;
+    owned.cdp_session_id = if (opts.cdp_session_id) |sid| try arena.dupe(u8, sid) else null;
+    owned.body = if (opts.body) |body| try arena.dupe(u8, body) else null;
+    owned.header = if (opts.header) |header| try arena.dupeSentinel(u8, header, 0) else null;
+    owned.referer = if (opts.referer) |referer| try arena.dupe(u8, referer) else null;
+    owned.initiator_url = if (opts.initiator_url) |site| switch (site) {
+        .none => .none,
+        .url => |url| .{ .url = try arena.dupeSentinel(u8, url, 0) },
+    } else null;
+    owned.initiator_origin = if (opts.initiator_origin) |origin| try arena.dupe(u8, origin) else null;
+    owned.kind = switch (opts.kind) {
+        .push => |state| .{ .push = if (state) |value| try arena.dupe(u8, value) else null },
+        .replace => |state| .{ .replace = if (state) |value| try arena.dupe(u8, value) else null },
+        else => opts.kind,
+    };
+    owned.source_element = null;
+    owned.form_data = null;
+    const qn = try arena.create(QueuedNavigation);
+    qn.* = .{
+        .arena = arena,
+        .url = try arena.dupeSentinel(u8, request_url, 0),
+        .opts = owned,
+        .is_about_something = URL.isAboutBlank(request_url),
+        .navigation_type = null,
+        .task = null,
+    };
+    _ = self.dropQueuedNavigation();
+    try self._session.scheduleNavigation(self);
+    self._queued_navigation = qn;
 }
 
 // Navigation can happen in many places, such as executing a <script> tag or
@@ -1344,7 +1384,8 @@ fn canScheduleNavigation(self: *Frame, new_target_type: NavigationType) bool {
         }
     }
 
-    const existing_target_type = (self._queued_navigation orelse return true).navigation_type;
+    // A browser navigation takes precedence over page-initiated navigation.
+    const existing_target_type = (self._queued_navigation orelse return true).navigation_type orelse return false;
 
     if (existing_target_type == new_target_type) {
         // same reason, than this latest one wins
@@ -1562,6 +1603,16 @@ fn dropQueuedNavigation(self: *Frame) bool {
     const queued = self.page.queued_navigation;
     if (std.mem.findScalar(*Frame, queued.items, self)) |idx| {
         _ = queued.swapRemove(idx);
+    }
+    if (qn.opts.cdp_id != null) {
+        self._session.notification.dispatch(.frame_navigate_failed, &.{
+            .frame_id = self._frame_id,
+            .loader_id = self._loader_id,
+            .timestamp = lp.datetime.timestamp(.boot),
+            .url = qn.url,
+            .err = error.TransferCanceled,
+            .opts = .{ .cdp_id = qn.opts.cdp_id, .cdp_session_id = qn.opts.cdp_session_id },
+        });
     }
     qn.release();
     return true;
@@ -2328,7 +2379,7 @@ pub fn isGoingAway(self: *const Frame) bool {
 }
 
 fn hasQueuedNavigation(self: *const Frame) bool {
-    if (self._queued_navigation != null) {
+    if (self._queued_navigation != null and self.page.startup == .running) {
         return true;
     }
     const parent = self.parent orelse return false;
@@ -4045,6 +4096,7 @@ const NavigateReason = enum {
 
 pub const NavigateOpts = struct {
     cdp_id: ?i64 = null,
+    cdp_session_id: ?[]const u8 = null,
     reason: NavigateReason = .address_bar,
     method: HttpClient.Method = .GET,
     body: ?[]const u8 = null,
@@ -4076,6 +4128,7 @@ pub const NavigateOpts = struct {
 
 pub const NavigatedOpts = struct {
     cdp_id: ?i64 = null,
+    cdp_session_id: ?[]const u8 = null,
     reason: NavigateReason = .address_bar,
     method: HttpClient.Method = .GET,
     // Retained on the frame's arena so Page.reload can replay the prior
@@ -4103,7 +4156,8 @@ pub const QueuedNavigation = struct {
     url: [:0]const u8,
     opts: NavigateOpts,
     is_about_something: bool, // about:blank or about:srcdoc
-    navigation_type: NavigationType,
+    // null for a browser navigation, which outranks page-initiated ones.
+    navigation_type: ?NavigationType,
     // The work that queued it: the navigation runs under it.
     task: ?JS.Attribution.Tag,
     settle_hold: JS.Attribution.Hold = .{},

@@ -704,7 +704,7 @@ pub fn processQueuedNavigation(self: *Session) !bool {
             i = 0;
         }
 
-        if (page.queued_navigation.items.len != 0) {
+        if (page.startup == .running and page.queued_navigation.items.len != 0) {
             // i was already incremented (and wrapped) to the "next" page
             self._nav_cursor = i;
             try self.processPageQueuedNavigation(page);
@@ -978,6 +978,10 @@ pub fn initiateRootNavigation(self: *Session, frame_id: u32, url: [:0]const u8, 
     const live = self.livePage(frame_id) orelse {
         lp.assert(false, "Session.initiateRootNavigation - no live page", .{});
     };
+
+    if (live.startup == .waiting_for_debugger) {
+        return live.frame.deferNavigation(url, opts);
+    }
 
     // Re-navigation before a previous root nav committed: drop the outstanding
     // replacement so `replaces` stays a single link, never a chain.

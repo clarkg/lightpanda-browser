@@ -368,6 +368,7 @@ fn navigate(cmd: *CDP.Command) !void {
     const opts: Frame.NavigateOpts = .{
         .reason = .address_bar,
         .cdp_id = cmd.input.id,
+        .cdp_session_id = cmd.routing_session_id,
         .kind = .{ .push = null },
         .referer = if (params.referrer) |source| try referrer.compute(frame.call_arena, policy, source, encoded_url) else null,
         .referrer_policy = policy,
@@ -465,6 +466,7 @@ fn doReload(cmd: *CDP.Command) !void {
     try session.initiateRootNavigation(frame._frame_id, reload_url, .{
         .reason = .address_bar,
         .cdp_id = cmd.input.id,
+        .cdp_session_id = cmd.routing_session_id,
         .kind = .reload,
         .force = if (params) |p| p.ignoreCache orelse false else false,
         .method = if (prev_nav) |p| p.method else .GET,
@@ -558,6 +560,7 @@ fn navigateToHistoryEntry(cmd: *CDP.Command) !void {
     const opts = Frame.NavigateOpts{
         .reason = .history,
         .cdp_id = cmd.input.id,
+        .cdp_session_id = cmd.routing_session_id,
         .kind = .{ .traverse = idx },
     };
 
@@ -679,7 +682,8 @@ pub fn frameCreated(target: *CDP.Target) !void {
 // an errorText (Chrome semantics: "present if and only if navigation has
 // failed") so the client isn't left waiting on the command id forever.
 pub fn frameNavigateFailed(target: *CDP.Target, event: *const Notification.FrameNavigateFailed) !void {
-    const session_id = target.session_id orelse return;
+    const session_id = event.opts.cdp_session_id orelse target.session_id orelse return;
+    if (!target.bc.attached_sessions.contains(session_id)) return;
 
     const input_id = event.opts.cdp_id orelse return;
     try target.cdp.sendJSON(.{
@@ -730,9 +734,8 @@ pub fn frameChildFrameDetached(target: *CDP.Target, event: *const Notification.F
 }
 
 pub fn frameNavigated(arena: Allocator, target: *CDP.Target, event: *const Notification.FrameNavigated) !void {
-    // detachTarget could be called, in which case, we still have a frame doing
-    // things, but no session.
-    const session_id = target.session_id orelse return;
+    // Context registration and preload scripts survive a detached primary session.
+    const session_id = target.session_id;
 
     const frame_id = &id.toFrameId(event.frame_id);
     const loader_id = &id.toLoaderId(event.loader_id);
@@ -745,17 +748,19 @@ pub fn frameNavigated(arena: Allocator, target: *CDP.Target, event: *const Notif
     // unfortunately have to put the input_id ito the NavigateOpts which gets
     // passed back into the notification.
     if (event.opts.cdp_id) |input_id| {
-        try cdp.sendJSON(.{
-            .id = input_id,
-            .result = .{
-                .frameId = frame_id,
-                .loaderId = loader_id,
-            },
-            .sessionId = session_id,
-        }, .{});
+        if (event.opts.cdp_session_id orelse session_id) |response_session_id| {
+            if (target.bc.attached_sessions.contains(response_session_id)) try cdp.sendJSON(.{
+                .id = input_id,
+                .result = .{
+                    .frameId = frame_id,
+                    .loaderId = loader_id,
+                },
+                .sessionId = response_session_id,
+            }, .{});
+        }
     }
 
-    if (target.page_life_cycle_events) {
+    if (target.page_life_cycle_events and session_id != null) {
         try cdp.sendEvent("Page.lifecycleEvent", LifecycleEvent{
             .name = "init",
             .frameId = frame_id,
@@ -776,7 +781,7 @@ pub fn frameNavigated(arena: Allocator, target: *CDP.Target, event: *const Notif
         .initialFrameNavigation => "initialFrameNavigation",
     };
 
-    if (reason_ != null) {
+    if (reason_ != null and session_id != null) {
         try cdp.sendEvent("Page.frameClearedScheduledNavigation", .{
             .frameId = frame_id,
         }, .{ .session_id = session_id });
@@ -794,7 +799,7 @@ pub fn frameNavigated(arena: Allocator, target: *CDP.Target, event: *const Notif
     // frames (iframes), clearing all contexts would destroy the main frame's
     // context, causing Puppeteer's frame.evaluate()/frame.content() to hang
     // forever.
-    if (is_root_frame) {
+    if (is_root_frame and session_id != null) {
         try cdp.sendEvent("Runtime.executionContextsCleared", null, .{ .session_id = session_id });
     }
 
@@ -806,7 +811,7 @@ pub fn frameNavigated(arena: Allocator, target: *CDP.Target, event: *const Notif
     const frame = target.session.findFrameByFrameId(event.frame_id) orelse return error.FrameNotFound;
 
     // frameNavigated event
-    try cdp.sendEvent("Page.frameNavigated", .{
+    if (session_id != null) try cdp.sendEvent("Page.frameNavigated", .{
         .type = "Navigation",
         .frame = FrameWriter{ .target = target, .frame = frame },
     }, .{ .session_id = session_id });
@@ -894,7 +899,7 @@ pub fn frameNavigated(arena: Allocator, target: *CDP.Target, event: *const Notif
     // The DOM.documentUpdated event must be send after the frameNavigated one.
     // chromedp client expects to receive the events is this order.
     // see https://github.com/chromedp/chromedp/issues/1558
-    try cdp.sendEvent("DOM.documentUpdated", null, .{ .session_id = session_id });
+    if (session_id != null) try cdp.sendEvent("DOM.documentUpdated", null, .{ .session_id = session_id });
 }
 
 pub fn frameNavigatedWithinDocument(target: *CDP.Target, event: *const Notification.FrameNavigatedWithinDocument) !void {
