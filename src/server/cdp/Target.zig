@@ -266,6 +266,7 @@ fn deinitIsolatedWorlds(self: *Target) void {
 // fails: the target is freed either way, and nothing may be left pointing
 // to it.
 pub fn close(self: *Target) !void {
+    if (self.mainFrame()) |frame| frame.cancelQueuedNavigation();
     const bc = self.bc;
     defer {
         bc.detachTargetSessions(self);

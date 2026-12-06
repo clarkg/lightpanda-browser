@@ -218,6 +218,9 @@ worker_scopes: std.DoublyLinkedList = .{},
 // individually. See js.GlobalTracker.
 globals: js.GlobalTracker,
 
+// An explicit blank CDP target can defer navigation while debugger setup runs.
+startup: enum { running, waiting_for_debugger } = .running,
+
 // Double buffered so that, as we process one list of queued navigations, new
 // entries are added to the separate buffer. Prevents endless navigation loops
 // and invalidation of the list during iteration.

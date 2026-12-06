@@ -53,7 +53,11 @@ pub fn processMessage(cmd: *CDP.Command) !void {
     }, cmd.input.action) orelse return error.UnknownMethod;
 
     switch (action) {
-        .runIfWaitingForDebugger => return cmd.sendResult(null, .{}),
+        .runIfWaitingForDebugger => {
+            const target = cmd.target() catch return cmd.sendResult(null, .{});
+            if (target.mainPage()) |page| page.startup = .running;
+            return cmd.sendResult(null, .{});
+        },
         .enable => return enable(cmd),
         .disable => return disable(cmd),
         // Bookkeeping that can neither observe nor change the page's global.
