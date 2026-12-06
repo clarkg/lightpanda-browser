@@ -561,9 +561,9 @@ fn setAutoAttach(cmd: *CDP.Command) !void {
         }
     }
 
-    cmd.cdp.target_auto_attach = if (!params.autoAttach or !filterIncludesPage(params.filter))
+    cmd.cdp.target_auto_attach = if (!params.autoAttach)
         .disabled
-    else if (params.waitForDebuggerOnStart)
+    else if (params.waitForDebuggerOnStart and filterIncludesPage(params.filter))
         .waiting
     else
         .running;
@@ -1354,6 +1354,21 @@ test "cdp.target: setAutoAttach with page-exclude filter sends no attachedToTarg
     try ctx.expectSentCount(1);
 }
 
+test "cdp.target: Puppeteer receives new pages with its startup filter" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    _ = try ctx.loadBrowserContext(.{});
+    try ctx.processMessage(.{ .id = 1, .method = "Target.setAutoAttach", .params = .{
+        .autoAttach = true,
+        .waitForDebuggerOnStart = true,
+        .filter = [_]TargetFilter{ .{ .type = "page", .exclude = true }, .{} },
+    } });
+    try ctx.processMessage(.{ .id = 2, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
+    const events = try sentEvents(&ctx, "Target.attachedToTarget");
+    try testing.expectEqual(1, events.len);
+    try testing.expectEqual(false, events[0].object.get("params").?.object.get("waitingForDebugger").?.bool);
+}
+
 test "cdp.target: setAutoAttach without filter still sends startup attachedToTarget" {
     var ctx = try testing.context();
     defer ctx.deinit();
@@ -1522,6 +1537,8 @@ test "cdp.target: startup wait resumes one target twice and closes another queue
     try ctx.processMessage(.{ .id = 21, .method = "Network.enable", .sessionId = b.session_id.? });
     try ctx.processMessage(.{ .id = 22, .method = "Page.navigate", .sessionId = a.session_id.?, .params = .{ .url = startup_url ++ "?a" } });
     try ctx.processMessage(.{ .id = 23, .method = "Page.navigate", .sessionId = b.session_id.?, .params = .{ .url = startup_url ++ "?b" } });
+    try ctx.processMessage(.{ .id = 30, .method = "Runtime.runIfWaitingForDebugger" });
+    try ctx.expectSentResult(null, .{ .id = 30 });
     try ctx.processMessage(.{ .id = 24, .method = "Runtime.runIfWaitingForDebugger", .sessionId = b.session_id.? });
     try ctx.processMessage(.{ .id = 25, .method = "Runtime.runIfWaitingForDebugger", .sessionId = b.session_id.? });
     var runner = b.session.runner(.{});

@@ -1036,28 +1036,11 @@ fn recordNavigateTelemetry(self: *Frame, tls: bool) void {
 pub fn deferNavigation(self: *Frame, request_url: [:0]const u8, opts: NavigateOpts) !void {
     const arena = try self._session.getArena(.small, "deferNavigation");
     errdefer arena.release();
-    var owned = opts;
-    owned.cdp_session_id = if (opts.cdp_session_id) |sid| try arena.dupe(u8, sid) else null;
-    owned.body = if (opts.body) |body| try arena.dupe(u8, body) else null;
-    owned.header = if (opts.header) |header| try arena.dupeSentinel(u8, header, 0) else null;
-    owned.referer = if (opts.referer) |referer| try arena.dupe(u8, referer) else null;
-    owned.initiator_url = if (opts.initiator_url) |site| switch (site) {
-        .none => .none,
-        .url => |url| .{ .url = try arena.dupeSentinel(u8, url, 0) },
-    } else null;
-    owned.initiator_origin = if (opts.initiator_origin) |origin| try arena.dupe(u8, origin) else null;
-    owned.kind = switch (opts.kind) {
-        .push => |state| .{ .push = if (state) |value| try arena.dupe(u8, value) else null },
-        .replace => |state| .{ .replace = if (state) |value| try arena.dupe(u8, value) else null },
-        else => opts.kind,
-    };
-    owned.source_element = null;
-    owned.form_data = null;
     const qn = try arena.create(QueuedNavigation);
     qn.* = .{
         .arena = arena,
         .url = try arena.dupeSentinel(u8, request_url, 0),
-        .opts = owned,
+        .opts = try opts.copyForQueuedCommand(arena),
         .is_about_something = URL.isAboutBlank(request_url),
         .navigation_type = null,
         .task = null,
@@ -1297,7 +1280,7 @@ fn scheduleNavigationWithArena(originator: *Frame, arena: *lp.Arena, request_url
     // navigation. The originator's frame may be torn down before navigate()
     // runs (processRootQueuedNavigation rebuilds the Page in-place), so
     // allocate from the QueuedNavigation arena which outlives that tear-down.
-    var nav_opts = opts;
+    var nav_opts = if (opts.cdp_id != null) try opts.copyForQueuedCommand(arena) else opts;
     nav_opts.source_element = null;
     nav_opts.form_data = null;
     const referrer_source = originator.referrerSource();
@@ -4130,6 +4113,27 @@ pub const NavigateOpts = struct {
     source_element: ?*Element = null,
     form_data: ?*FormData = null,
     user_initiated: bool = false,
+
+    fn copyForQueuedCommand(self: NavigateOpts, arena: *lp.Arena) !NavigateOpts {
+        var owned = self;
+        owned.cdp_session_id = if (self.cdp_session_id) |sid| try arena.dupe(u8, sid) else null;
+        owned.body = if (self.body) |body| try arena.dupe(u8, body) else null;
+        owned.header = if (self.header) |header| try arena.dupeSentinel(u8, header, 0) else null;
+        owned.referer = if (self.referer) |referer| try arena.dupe(u8, referer) else null;
+        owned.initiator_url = if (self.initiator_url) |site| switch (site) {
+            .none => .none,
+            .url => |url| .{ .url = try arena.dupeSentinel(u8, url, 0) },
+        } else null;
+        owned.initiator_origin = if (self.initiator_origin) |origin| try arena.dupe(u8, origin) else null;
+        owned.kind = switch (self.kind) {
+            .push => |state| .{ .push = if (state) |value| try arena.dupe(u8, value) else null },
+            .replace => |state| .{ .replace = if (state) |value| try arena.dupe(u8, value) else null },
+            else => self.kind,
+        };
+        owned.source_element = null;
+        owned.form_data = null;
+        return owned;
+    }
 };
 
 pub const NavigatedOpts = struct {
