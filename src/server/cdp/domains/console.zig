@@ -39,13 +39,17 @@ pub fn processMessage(cmd: *CDP.Command) !void {
 
 fn enable(cmd: *CDP.Command) !void {
     const target = try cmd.target();
-    try target.consoleEnable();
+    if (cmd.attachedSession()) |attached| {
+        try target.consoleEnable(attached);
+    }
     return cmd.sendResult(null, .{});
 }
 
 fn disable(cmd: *CDP.Command) !void {
     const target = try cmd.target();
-    target.consoleDisable();
+    if (cmd.attachedSession()) |attached| {
+        target.consoleDisable(attached);
+    }
     return cmd.sendResult(null, .{});
 }
 
@@ -59,7 +63,10 @@ const ConsoleMessage = struct {
 };
 
 pub fn consoleMessage(arena: Allocator, target: *CDP.Target, event: *const Notification.ConsoleMessage) !void {
-    const session_id = target.session_id orelse return;
+    // A closing target's sessions are already detached, and its page may be gone.
+    if (!target.enabled(.console)) {
+        return;
+    }
 
     // format values
     var aw: std.Io.Writer.Allocating = .init(arena);
@@ -69,11 +76,11 @@ pub fn consoleMessage(arena: Allocator, target: *CDP.Target, event: *const Notif
         try v.format(w);
     }
 
-    return target.cdp.sendEvent("Console.messageAdded", ConsoleMessage{
+    return target.emit(.console, "Console.messageAdded", ConsoleMessage{
         .source = @tagName(event.source),
         .level = @tagName(event.type),
         .text = aw.written(),
-    }, .{ .session_id = session_id });
+    });
 }
 
 const testing = @import("../testing.zig");

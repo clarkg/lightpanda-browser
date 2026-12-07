@@ -429,7 +429,7 @@ pub const BrowserContext = struct {
         // go to each session that enabled it.
         domains: std.EnumSet(Domain) = .empty,
 
-        pub const Domain = enum { log, network, runtime };
+        pub const Domain = enum { console, log, network, runtime };
 
         /// V8 -> this session. Stamp OUR id on responses and events.
         pub fn onInspectorResponse(ctx: *anyopaque, _: u32, msg: []const u8) void {
@@ -816,6 +816,9 @@ pub const BrowserContext = struct {
         }
         if (kv.value.domains.contains(.runtime)) {
             target.runtimeDisable(kv.value);
+        }
+        if (kv.value.domains.contains(.console)) {
+            target.consoleDisable(kv.value);
         }
         self.destroySession(kv.value);
         return true;

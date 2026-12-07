@@ -599,11 +599,18 @@ pub fn lifecycleEventsDisable(self: *Target) void {
     notification.unregister(.frame_settled, self);
 }
 
-pub fn consoleEnable(self: *Target) !void {
+// Console messages go to each session that enabled Console. The target
+// listens for them while any of its sessions has it on.
+pub fn consoleEnable(self: *Target, attached: *AttachedSession) !void {
     try self.bc.notification.register(.console_message, self, onConsoleMessage);
+    attached.domains.insert(.console);
 }
 
-pub fn consoleDisable(self: *Target) void {
+pub fn consoleDisable(self: *Target, attached: *AttachedSession) void {
+    attached.domains.remove(.console);
+    if (self.enabled(.console)) {
+        return;
+    }
     self.bc.notification.unregister(.console_message, self);
 }
 
