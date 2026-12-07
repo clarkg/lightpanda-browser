@@ -75,3 +75,66 @@ pub fn consoleMessage(arena: Allocator, target: *CDP.Target, event: *const Notif
         .text = aw.written(),
     }, .{ .session_id = session_id });
 }
+
+const testing = @import("../testing.zig");
+const js = @import("../../../browser/js/js.zig");
+
+// As in Chrome, each session that enabled Console gets its own copy of each
+// message, and no other session does.
+test "cdp.Console: messages go to each session that enabled Console" {
+    testing.silenceLog(&.{.js});
+
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-CON", .url = "hi.html", .target_id = "FID-0000000CON".*, .session_id = "SID-PRIMARY" });
+    const target = try testing.firstTarget(bc);
+    _ = try bc.attachSession(target, "SID-AUX", null);
+
+    const frame = target.mainFrame() orelse unreachable;
+    var ls: js.Local.Scope = undefined;
+    frame.js.localScope(&ls);
+    defer ls.deinit();
+
+    // Only the second session enables Console.
+    try ctx.processMessage(.{ .id = 1, .method = "Console.enable", .sessionId = "SID-AUX" });
+    _ = try ls.local.exec("console.log('aux')", null);
+    try testing.expectEqual(1, try ctx.countSentEvents("Console.messageAdded", "SID-AUX"));
+    try testing.expectEqual(0, try ctx.countSentEvents("Console.messageAdded", "SID-PRIMARY"));
+    try ctx.expectSentEvent("Console.messageAdded", .{ .level = "log", .text = "aux" }, .{ .session_id = "SID-AUX" });
+
+    // Both enable it: one copy each.
+    try ctx.processMessage(.{ .id = 2, .method = "Console.enable", .sessionId = "SID-PRIMARY" });
+    _ = try ls.local.exec("console.log('both')", null);
+    try testing.expectEqual(2, try ctx.countSentEvents("Console.messageAdded", "SID-AUX"));
+    try testing.expectEqual(1, try ctx.countSentEvents("Console.messageAdded", "SID-PRIMARY"));
+    try ctx.expectSentEvent("Console.messageAdded", .{ .level = "log", .text = "both" }, .{ .session_id = "SID-PRIMARY" });
+
+    // The first disables it. The second keeps getting them.
+    try ctx.processMessage(.{ .id = 3, .method = "Console.disable", .sessionId = "SID-PRIMARY" });
+    _ = try ls.local.exec("console.log('disabled')", null);
+    try testing.expectEqual(3, try ctx.countSentEvents("Console.messageAdded", "SID-AUX"));
+    try testing.expectEqual(1, try ctx.countSentEvents("Console.messageAdded", "SID-PRIMARY"));
+}
+
+test "cdp.Console: a session that never enabled Console gets no messages" {
+    testing.silenceLog(&.{.js});
+
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-CON", .url = "hi.html", .target_id = "FID-0000000CON".*, .session_id = "SID-PRIMARY" });
+    const target = try testing.firstTarget(bc);
+    _ = try bc.attachSession(target, "SID-AUX", null);
+
+    try ctx.processMessage(.{ .id = 1, .method = "Console.enable", .sessionId = "SID-AUX" });
+    try ctx.processMessage(.{ .id = 2, .method = "Target.detachFromTarget", .params = .{ .sessionId = "SID-AUX" } });
+    try ctx.expectSentResult(null, .{ .id = 2 });
+
+    const frame = target.mainFrame() orelse unreachable;
+    var ls: js.Local.Scope = undefined;
+    frame.js.localScope(&ls);
+    defer ls.deinit();
+    _ = try ls.local.exec("console.log('detached')", null);
+    try testing.expectEqual(0, try ctx.countSentEvents("Console.messageAdded", "SID-PRIMARY"));
+}

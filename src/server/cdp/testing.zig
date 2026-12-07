@@ -265,6 +265,20 @@ pub const TestContext = struct {
         return null;
     }
 
+    /// Number of `method` events the client received on `session_id`.
+    pub fn countSentEvents(self: *TestContext, method: []const u8, session_id: []const u8) !usize {
+        var count: usize = 0;
+        var i: usize = 0;
+        while (try self.getSentMessage(i)) |msg| : (i += 1) {
+            const sent_method = msg.object.get("method") orelse continue;
+            const sent_session_id = msg.object.get("sessionId") orelse continue;
+            if (std.mem.eql(u8, sent_method.string, method) and std.mem.eql(u8, sent_session_id.string, session_id)) {
+                count += 1;
+            }
+        }
+        return count;
+    }
+
     /// Advances the page so asynchronous events get a chance to be sent.
     fn tick(self: *TestContext) !void {
         if (self.cdp_.browser_context) |*bc| {
