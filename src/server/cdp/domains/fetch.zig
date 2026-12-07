@@ -974,14 +974,16 @@ const ResponseStageProbe = struct {
         self.err = err;
     }
 
+    // The first request creates the tab's page, later ones reuse it.
     fn start(self: *ResponseStageProbe, bc: *CDP.BrowserContext, url: [:0]const u8) !void {
-        const page = try bc.session.createPage();
+        const target = try testing.firstTarget(bc);
+        const frame_id = target.frame_id orelse (try bc.session.createPage()).frame_id;
         try bc.cdp.browser.http_client.request(.{
-            .frame_id = page.frame_id,
+            .frame_id = frame_id,
             .loader_id = 7,
             .method = .GET,
             .url = url,
-            .origin = (try testing.firstTarget(bc)).security_origin,
+            .origin = target.security_origin,
             .credentials_mode = .omit,
             .request_mode = .no_cors,
             .resource_type = .script,
@@ -1843,4 +1845,411 @@ test "cdp.Fetch: failRequest on a pause stopLoading is aborting is a no-op" {
 
 test "cdp.Fetch: fulfillRequest on a pause stopLoading is aborting is a no-op" {
     try expectCommandOnStoppedPauseIsNoop(.{ .id = 2, .method = "Fetch.fulfillRequest", .params = .{ .requestId = "INT-0000000001", .responseCode = 200 } });
+}
+
+// Several sessions on one tab. In Chrome each session's Fetch.enable is a layer
+// in attach order: a request pauses at the session attached last first and
+// moves to earlier ones on continueRequest; a response pauses at the session
+// attached first first and moves to later ones.
+
+// A tab with two sessions: SID-A, attached first, and SID-B.
+fn twoSessions(ctx: *testing.TestContext) !*CDP.BrowserContext {
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-FS", .session_id = "SID-A", .target_id = "TID-FS-0000000".* });
+    _ = try bc.attachSession(try testing.firstTarget(bc), "SID-B", null);
+    return bc;
+}
+
+const no_params = struct {}{};
+
+// Sends a command through `session_id` and expects it to succeed.
+fn sendOn(ctx: *testing.TestContext, cmd_id: i64, session_id: []const u8, method: []const u8, params: anytype) !void {
+    try ctx.processMessage(.{ .id = cmd_id, .method = method, .params = params, .sessionId = session_id });
+    try std.testing.expectEqualStrings("ok", try replyOutcome(ctx, cmd_id));
+}
+
+// "ok" when command `cmd_id` succeeded, else its error's code and message.
+fn replyOutcome(ctx: *testing.TestContext, cmd_id: i64) ![]const u8 {
+    try ctx.read();
+    for (ctx.received.items) |message| {
+        const reply_id = message.object.get("id") orelse continue;
+        if (reply_id.integer != cmd_id) continue;
+        const err = (message.object.get("error") orelse return "ok").object;
+        return std.fmt.allocPrint(testing.arena_allocator, "{d} {s}", .{ err.get("code").?.integer, err.get("message").?.string });
+    }
+    return error.NoReply;
+}
+
+// The Fetch events sent so far, one line each: the session, the method, the
+// request id, and the status of a response-stage pause.
+fn sentFetchEvents(ctx: *testing.TestContext) ![]const u8 {
+    try ctx.read();
+    var out: std.ArrayList(u8) = .empty;
+    for (ctx.received.items) |message| {
+        const method = (message.object.get("method") orelse continue).string;
+        if (!std.mem.startsWith(u8, method, "Fetch.")) continue;
+        const params = message.object.get("params").?.object;
+        const session_id = if (message.object.get("sessionId")) |s| s.string else "root";
+        try out.print(testing.arena_allocator, "{s} {s} {s}", .{ session_id, method["Fetch.".len..], params.get("requestId").?.string });
+        if (params.get("responseStatusCode")) |status| {
+            try out.print(testing.arena_allocator, " {d}", .{status.integer});
+        }
+        try out.append(testing.arena_allocator, '\n');
+    }
+    return out.items;
+}
+
+fn expectFetchEvents(ctx: *testing.TestContext, expected: []const u8) !void {
+    try std.testing.expectEqualStrings(expected, try sentFetchEvents(ctx));
+}
+
+// Starts the request and ticks until it pauses or settles.
+fn startUntilPausedOrSettled(probe: *ResponseStageProbe, bc: *CDP.BrowserContext, url: [:0]const u8) !void {
+    const paused = bc.cdp.browser.http_client.intercepted;
+    try probe.start(bc, url);
+    try tickUntilPausedOrSettled(probe, bc, paused);
+}
+
+// Ticks until more than `paused` transfers are paused, or the request settles.
+fn tickUntilPausedOrSettled(probe: *const ResponseStageProbe, bc: *CDP.BrowserContext, paused: usize) !void {
+    const client = &bc.cdp.browser.http_client;
+    for (0..100) |_| {
+        if (client.intercepted > paused or probe.done or probe.err != null) return;
+        _ = try client.tick(20);
+    }
+    return error.NeverSettled;
+}
+
+test "cdp.Fetch: two sessions each pause the requests their own patterns select" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try twoSessions(&ctx);
+    try sendOn(&ctx, 1, "SID-A", "Fetch.enable", .{ .patterns = .{.{ .urlPattern = "*/xhr" }} });
+    try sendOn(&ctx, 2, "SID-B", "Fetch.enable", .{ .patterns = .{.{ .urlPattern = "*/xhr/json" }} });
+
+    var a: ResponseStageProbe = .{};
+    defer a.deinit();
+    try startUntilPausedOrSettled(&a, bc, "http://127.0.0.1:9582/xhr");
+    var b: ResponseStageProbe = .{};
+    defer b.deinit();
+    try startUntilPausedOrSettled(&b, bc, "http://127.0.0.1:9582/xhr/json");
+
+    try expectFetchEvents(&ctx,
+        \\SID-A requestPaused INT-0000000001
+        \\SID-B requestPaused INT-0000000002
+        \\
+    );
+
+    try sendOn(&ctx, 3, "SID-A", "Fetch.continueRequest", .{ .requestId = "INT-0000000001" });
+    try sendOn(&ctx, 4, "SID-B", "Fetch.continueRequest", .{ .requestId = "INT-0000000002" });
+    try a.tickUntilSettled(bc);
+    try b.tickUntilSettled(bc);
+    try testing.expect(a.done and b.done);
+    try testing.expectEqual(0, bc.cdp.browser.http_client.intercepted);
+}
+
+test "cdp.Fetch: overlapping patterns pause a request at each session in turn, the last attached first" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try twoSessions(&ctx);
+    // Like Chrome, the order is attach order, whatever the enable order.
+    try sendOn(&ctx, 1, "SID-B", "Fetch.enable", .{ .patterns = .{.{ .urlPattern = "*/xhr" }} });
+    try sendOn(&ctx, 2, "SID-A", "Fetch.enable", .{ .patterns = .{.{ .urlPattern = "*/xhr" }} });
+
+    var probe: ResponseStageProbe = .{};
+    defer probe.deinit();
+    try startUntilPausedOrSettled(&probe, bc, "http://127.0.0.1:9582/xhr");
+    try expectFetchEvents(&ctx,
+        \\SID-B requestPaused INT-0000000001
+        \\
+    );
+
+    try sendOn(&ctx, 3, "SID-B", "Fetch.continueRequest", .{ .requestId = "INT-0000000001" });
+    try expectFetchEvents(&ctx,
+        \\SID-B requestPaused INT-0000000001
+        \\SID-A requestPaused INT-0000000002
+        \\
+    );
+    try testing.expectEqual(false, probe.done);
+
+    try sendOn(&ctx, 4, "SID-A", "Fetch.continueRequest", .{ .requestId = "INT-0000000002" });
+    try probe.tickUntilSettled(bc);
+    try testing.expect(probe.done);
+    try testing.expectEqualSlices(u8, repeat("1234567890", 10), probe.body.items);
+    try testing.expectEqual(0, bc.cdp.browser.http_client.intercepted);
+}
+
+test "cdp.Fetch: a session cannot answer a request paused at another session" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try twoSessions(&ctx);
+    try sendOn(&ctx, 1, "SID-A", "Fetch.enable", .{ .patterns = .{.{ .urlPattern = "*/xhr" }} });
+    try sendOn(&ctx, 2, "SID-B", "Fetch.enable", .{ .patterns = .{.{ .urlPattern = "*/xhr" }} });
+
+    var probe: ResponseStageProbe = .{};
+    defer probe.deinit();
+    try startUntilPausedOrSettled(&probe, bc, "http://127.0.0.1:9582/xhr");
+    try expectFetchEvents(&ctx,
+        \\SID-B requestPaused INT-0000000001
+        \\
+    );
+
+    // The answer each command gives an unknown id.
+    try ctx.processMessage(.{ .id = 3, .method = "Fetch.continueRequest", .params = .{ .requestId = "INT-0000000001" }, .sessionId = "SID-A" });
+    try std.testing.expectEqualStrings("-31998 RequestNotFound", try replyOutcome(&ctx, 3));
+    try ctx.processMessage(.{ .id = 4, .method = "Fetch.failRequest", .params = .{ .requestId = "INT-0000000001", .errorReason = "Failed" }, .sessionId = "SID-A" });
+    try std.testing.expectEqualStrings("-31998 RequestNotFound", try replyOutcome(&ctx, 4));
+    try ctx.processMessage(.{ .id = 5, .method = "Fetch.continueResponse", .params = .{ .requestId = "INT-0000000001" }, .sessionId = "SID-A" });
+    try std.testing.expectEqualStrings("-32000 Invalid InterceptionId.", try replyOutcome(&ctx, 5));
+    try testing.expectEqual(false, probe.done);
+    try testing.expectEqual(null, probe.err);
+    try testing.expectEqual(1, bc.cdp.browser.http_client.intercepted);
+
+    try sendOn(&ctx, 6, "SID-B", "Fetch.continueRequest", .{ .requestId = "INT-0000000001" });
+    try expectFetchEvents(&ctx,
+        \\SID-B requestPaused INT-0000000001
+        \\SID-A requestPaused INT-0000000002
+        \\
+    );
+    try sendOn(&ctx, 7, "SID-A", "Fetch.continueRequest", .{ .requestId = "INT-0000000002" });
+    try probe.tickUntilSettled(bc);
+    try testing.expect(probe.done);
+}
+
+test "cdp.Fetch: fulfillRequest ends the request at the session that fulfills it" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try twoSessions(&ctx);
+    try sendOn(&ctx, 1, "SID-A", "Fetch.enable", .{ .patterns = .{.{ .urlPattern = "*/xhr" }} });
+    try sendOn(&ctx, 2, "SID-B", "Fetch.enable", .{ .patterns = .{.{ .urlPattern = "*/xhr" }} });
+
+    var probe: ResponseStageProbe = .{};
+    defer probe.deinit();
+    try startUntilPausedOrSettled(&probe, bc, "http://127.0.0.1:9582/xhr");
+    try sendOn(&ctx, 3, "SID-B", "Fetch.fulfillRequest", .{
+        .requestId = "INT-0000000001",
+        .responseCode = 200,
+        .body = "ZnVsZmlsbGVk", // "fulfilled"
+    });
+    try probe.tickUntilSettled(bc);
+    try testing.expectEqualSlices(u8, "fulfilled", probe.body.items);
+    try expectFetchEvents(&ctx,
+        \\SID-B requestPaused INT-0000000001
+        \\
+    );
+    try testing.expectEqual(0, bc.cdp.browser.http_client.intercepted);
+}
+
+test "cdp.Fetch: a session that disables Fetch hands its paused request to the next session" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try twoSessions(&ctx);
+    try sendOn(&ctx, 1, "SID-A", "Fetch.enable", .{ .patterns = .{.{ .urlPattern = "*/xhr" }} });
+    try sendOn(&ctx, 2, "SID-B", "Fetch.enable", .{ .patterns = .{.{ .urlPattern = "*/xhr" }} });
+
+    var probe: ResponseStageProbe = .{};
+    defer probe.deinit();
+    try startUntilPausedOrSettled(&probe, bc, "http://127.0.0.1:9582/xhr");
+
+    try sendOn(&ctx, 3, "SID-B", "Fetch.disable", no_params);
+    try expectFetchEvents(&ctx,
+        \\SID-B requestPaused INT-0000000001
+        \\SID-A requestPaused INT-0000000002
+        \\
+    );
+    try testing.expectEqual(false, probe.done);
+
+    // No session is left after SID-A: the request goes on.
+    try sendOn(&ctx, 4, "SID-A", "Fetch.disable", no_params);
+    try probe.tickUntilSettled(bc);
+    try testing.expect(probe.done);
+    try testing.expectEqualSlices(u8, repeat("1234567890", 10), probe.body.items);
+    try testing.expectEqual(0, bc.cdp.browser.http_client.intercepted);
+}
+
+test "cdp.Fetch: a session that detaches hands its paused request to the next session" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try twoSessions(&ctx);
+    try sendOn(&ctx, 1, "SID-A", "Fetch.enable", .{ .patterns = .{.{ .urlPattern = "*/xhr" }} });
+    try sendOn(&ctx, 2, "SID-B", "Fetch.enable", .{ .patterns = .{.{ .urlPattern = "*/xhr" }} });
+
+    var probe: ResponseStageProbe = .{};
+    defer probe.deinit();
+    try startUntilPausedOrSettled(&probe, bc, "http://127.0.0.1:9582/xhr");
+
+    try ctx.processMessage(.{ .id = 3, .method = "Target.detachFromTarget", .params = .{ .sessionId = "SID-B" } });
+    try std.testing.expectEqualStrings("ok", try replyOutcome(&ctx, 3));
+    try expectFetchEvents(&ctx,
+        \\SID-B requestPaused INT-0000000001
+        \\SID-A requestPaused INT-0000000002
+        \\
+    );
+
+    try sendOn(&ctx, 4, "SID-A", "Fetch.continueRequest", .{ .requestId = "INT-0000000002" });
+    try probe.tickUntilSettled(bc);
+    try testing.expect(probe.done);
+    try testing.expectEqual(0, bc.cdp.browser.http_client.intercepted);
+}
+
+test "cdp.Fetch: enabling Fetch again keeps a session's place, and it never sees a request twice" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try twoSessions(&ctx);
+    try sendOn(&ctx, 1, "SID-A", "Fetch.enable", .{ .patterns = .{.{ .urlPattern = "*/xhr" }} });
+    try sendOn(&ctx, 2, "SID-B", "Fetch.enable", .{ .patterns = .{.{ .urlPattern = "*/xhr" }} });
+
+    var first: ResponseStageProbe = .{};
+    defer first.deinit();
+    try startUntilPausedOrSettled(&first, bc, "http://127.0.0.1:9582/xhr");
+    try sendOn(&ctx, 3, "SID-B", "Fetch.continueRequest", .{ .requestId = "INT-0000000001" });
+    try expectFetchEvents(&ctx,
+        \\SID-B requestPaused INT-0000000001
+        \\SID-A requestPaused INT-0000000002
+        \\
+    );
+    // New patterns while the request is at SID-A: SID-B already passed it on.
+    try sendOn(&ctx, 4, "SID-B", "Fetch.enable", .{ .patterns = .{ .{ .urlPattern = "*/xhr" }, .{ .urlPattern = "*/json" } } });
+    try sendOn(&ctx, 5, "SID-A", "Fetch.continueRequest", .{ .requestId = "INT-0000000002" });
+    try first.tickUntilSettled(bc);
+    try testing.expect(first.done);
+    try expectFetchEvents(&ctx,
+        \\SID-B requestPaused INT-0000000001
+        \\SID-A requestPaused INT-0000000002
+        \\
+    );
+
+    // Disabling and enabling again doesn't move it either, as in Chrome.
+    try sendOn(&ctx, 6, "SID-B", "Fetch.disable", no_params);
+    try sendOn(&ctx, 7, "SID-B", "Fetch.enable", .{ .patterns = .{.{ .urlPattern = "*/xhr" }} });
+    var second: ResponseStageProbe = .{};
+    defer second.deinit();
+    try startUntilPausedOrSettled(&second, bc, "http://127.0.0.1:9582/xhr");
+    try sendOn(&ctx, 8, "SID-B", "Fetch.continueRequest", .{ .requestId = "INT-0000000003" });
+    try sendOn(&ctx, 9, "SID-A", "Fetch.continueRequest", .{ .requestId = "INT-0000000004" });
+    try second.tickUntilSettled(bc);
+    try testing.expect(second.done);
+    try expectFetchEvents(&ctx,
+        \\SID-B requestPaused INT-0000000001
+        \\SID-A requestPaused INT-0000000002
+        \\SID-B requestPaused INT-0000000003
+        \\SID-A requestPaused INT-0000000004
+        \\
+    );
+}
+
+test "cdp.Fetch: the response stage pauses at each session in turn, the first attached first" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try twoSessions(&ctx);
+    try sendOn(&ctx, 1, "SID-B", "Fetch.enable", .{ .patterns = .{.{ .urlPattern = "*/xhr", .requestStage = "Response" }} });
+    try sendOn(&ctx, 2, "SID-A", "Fetch.enable", .{ .patterns = .{.{ .urlPattern = "*/xhr", .requestStage = "Response" }} });
+
+    var probe: ResponseStageProbe = .{};
+    defer probe.deinit();
+    try startUntilPausedOrSettled(&probe, bc, "http://127.0.0.1:9582/xhr");
+    try sendOn(&ctx, 3, "SID-A", "Fetch.continueResponse", .{ .requestId = "INT-0000000001" });
+    try expectFetchEvents(&ctx,
+        \\SID-A requestPaused INT-0000000001 200
+        \\SID-B requestPaused INT-0000000002 200
+        \\
+    );
+    try testing.expectEqual(false, probe.done);
+
+    try sendOn(&ctx, 4, "SID-B", "Fetch.continueResponse", .{ .requestId = "INT-0000000002" });
+    try probe.tickUntilSettled(bc);
+    try testing.expect(probe.done);
+    try testing.expectEqualSlices(u8, repeat("1234567890", 10), probe.body.items);
+    try testing.expectEqual(0, bc.cdp.browser.http_client.intercepted);
+}
+
+test "cdp.Fetch: an auth challenge goes only to the first attached session that handles auth" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try twoSessions(&ctx);
+    try sendOn(&ctx, 1, "SID-A", "Fetch.enable", .{ .patterns = .{.{ .urlPattern = "*" }}, .handleAuthRequests = true });
+    try sendOn(&ctx, 2, "SID-B", "Fetch.enable", .{ .patterns = .{.{ .urlPattern = "*" }}, .handleAuthRequests = true });
+
+    var probe: ResponseStageProbe = .{};
+    defer probe.deinit();
+    try startUntilPausedOrSettled(&probe, bc, "http://127.0.0.1:9582/xhr/401");
+    try sendOn(&ctx, 3, "SID-B", "Fetch.continueRequest", .{ .requestId = "INT-0000000001" });
+    try expectFetchEvents(&ctx,
+        \\SID-B requestPaused INT-0000000001
+        \\SID-A requestPaused INT-0000000002
+        \\
+    );
+    try sendOn(&ctx, 4, "SID-A", "Fetch.continueRequest", .{ .requestId = "INT-0000000002" });
+    try tickUntilPausedOrSettled(&probe, bc, 0);
+    try expectFetchEvents(&ctx,
+        \\SID-B requestPaused INT-0000000001
+        \\SID-A requestPaused INT-0000000002
+        \\SID-A authRequired INT-0000000003
+        \\
+    );
+
+    try sendOn(&ctx, 5, "SID-A", "Fetch.continueWithAuth", .{
+        .requestId = "INT-0000000003",
+        .authChallengeResponse = .{ .response = "CancelAuth" },
+    });
+    try probe.tickUntilSettled(bc);
+    try testing.expect(probe.done);
+    try testing.expectEqual(401, probe.status);
+    try testing.expectEqual(1, sentEventCount(&ctx, "Fetch.authRequired"));
+}
+
+test "cdp.Fetch: a session that disables Fetch declines the auth challenge it holds" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try twoSessions(&ctx);
+    try sendOn(&ctx, 1, "SID-A", "Fetch.enable", .{ .patterns = .{.{ .urlPattern = "*" }}, .handleAuthRequests = true });
+    try sendOn(&ctx, 2, "SID-B", "Fetch.enable", .{ .patterns = .{.{ .urlPattern = "*" }}, .handleAuthRequests = true });
+
+    var probe: ResponseStageProbe = .{};
+    defer probe.deinit();
+    try startUntilPausedOrSettled(&probe, bc, "http://127.0.0.1:9582/xhr/401");
+    try sendOn(&ctx, 3, "SID-B", "Fetch.continueRequest", .{ .requestId = "INT-0000000001" });
+    try expectFetchEvents(&ctx,
+        \\SID-B requestPaused INT-0000000001
+        \\SID-A requestPaused INT-0000000002
+        \\
+    );
+    try sendOn(&ctx, 4, "SID-A", "Fetch.continueRequest", .{ .requestId = "INT-0000000002" });
+    try tickUntilPausedOrSettled(&probe, bc, 0);
+
+    // Like Chrome, the challenge doesn't move to SID-B: it gets the Default
+    // answer, which delivers the 401.
+    try sendOn(&ctx, 5, "SID-A", "Fetch.disable", no_params);
+    try probe.tickUntilSettled(bc);
+    try testing.expect(probe.done);
+    try testing.expectEqual(401, probe.status);
+    try expectFetchEvents(&ctx,
+        \\SID-B requestPaused INT-0000000001
+        \\SID-A requestPaused INT-0000000002
+        \\SID-A authRequired INT-0000000003
+        \\
+    );
+}
+
+test "cdp.Fetch: closing the page cancels a paused request instead of handing it on" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try twoSessions(&ctx);
+    try sendOn(&ctx, 1, "SID-A", "Fetch.enable", .{ .patterns = .{.{ .urlPattern = "*/xhr" }} });
+    try sendOn(&ctx, 2, "SID-B", "Fetch.enable", .{ .patterns = .{.{ .urlPattern = "*/xhr" }} });
+
+    var probe: ResponseStageProbe = .{};
+    defer probe.deinit();
+    try startUntilPausedOrSettled(&probe, bc, "http://127.0.0.1:9582/xhr");
+
+    try ctx.processMessage(.{ .id = 3, .method = "Target.closeTarget", .params = .{ .targetId = "TID-FS-0000000" } });
+    try std.testing.expectEqualStrings("ok", try replyOutcome(&ctx, 3));
+    for (0..5) |_| {
+        _ = try bc.cdp.browser.http_client.tick(20);
+    }
+    try testing.expectEqual(false, probe.done);
+    try testing.expectEqual(0, bc.cdp.browser.http_client.intercepted);
+    try expectFetchEvents(&ctx,
+        \\SID-B requestPaused INT-0000000001
+        \\
+    );
 }

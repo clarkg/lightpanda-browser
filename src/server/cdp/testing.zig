@@ -293,7 +293,7 @@ pub const TestContext = struct {
         io.sleep(.fromMilliseconds(1), .awake) catch {};
     }
 
-    fn read(self: *TestContext) !void {
+    pub fn read(self: *TestContext) !void {
         while (true) {
             const n = posix.read(self.socket, self.read_buf[self.read_at..]) catch |err| switch (err) {
                 error.WouldBlock => return,
