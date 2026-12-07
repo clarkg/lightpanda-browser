@@ -95,16 +95,17 @@ const EnableParam = struct {
     handleAuthRequests: bool = false,
 };
 
-fn commandSessionId(cmd: *CDP.Command, target: *CDP.Target) ![]const u8 {
-    if (cmd.routing_session_id) |session_id| {
-        return cmd.cdp.resolveSessionId(session_id) orelse error.UnknownSessionId;
-    }
-    return target.session_id orelse error.UnknownSessionId;
+const AttachedSession = CDP.BrowserContext.AttachedSession;
+
+// Fetch state is per session: the one the command was sent through, else the
+// target's primary session.
+fn commandSession(cmd: *CDP.Command) !*AttachedSession {
+    return cmd.attachedSession() orelse error.UnknownSessionId;
 }
 
 fn disable(cmd: *CDP.Command) !void {
-    const target = try cmd.target();
-    target.fetchDisableForSession(try commandSessionId(cmd, target));
+    const attached = try commandSession(cmd);
+    attached.target.fetchDisable(attached);
     return cmd.sendResult(null, .{});
 }
 
@@ -115,93 +116,203 @@ fn enable(cmd: *CDP.Command) !void {
             return cmd.sendError(-32602, "Can't specify empty patterns with handleAuth set", .{});
         }
     }
-    const target = try cmd.target();
-    try target.fetchEnable(params.patterns, params.handleAuthRequests, try commandSessionId(cmd, target));
+    const attached = try commandSession(cmd);
+    try attached.target.fetchEnable(attached, params.patterns, params.handleAuthRequests);
     return cmd.sendResult(null, .{});
 }
 
-pub fn requestIntercept(arena: Allocator, target: *CDP.Target, intercept: *const Notification.RequestIntercept) !void {
-    // The session that enabled Fetch owns its interception events.
-    const session_id = target.fetch_session_id orelse return;
+// Where a paused request is: before it's sent, after its response, or on an
+// auth challenge.
+const Stage = enum { request, response, auth };
 
-    const transfer = intercept.transfer;
-    if (!target.intercept_state.matches(.Request, transfer.req.url, transfer.req.resource_type)) {
-        // Leaves wait_for_interception false: the request proceeds untouched.
-        return;
+fn stageOf(transfer: *const HttpClient.Transfer) Stage {
+    return switch (transfer.state.parked) {
+        .intercept_request => .request,
+        .intercept_response => .response,
+        .intercept_auth => .auth,
+        // pausedTransfer returns interception pauses only.
+        .cors, .robots => unreachable,
+    };
+}
+
+// Like Chrome, the target's sessions with Fetch on take turns at a request in
+// attach order. Before the request is sent, the session attached last sees it
+// first. Its response and an auth challenge go to the session attached first
+// first. Returns the next session after `holder` (or the first one, with no
+// holder) that pauses `transfer` at `stage`.
+fn nextSession(target: *CDP.Target, stage: Stage, transfer: *const HttpClient.Transfer, holder: ?*AttachedSession) ?*AttachedSession {
+    const sessions = target.bc.attached_sessions.values();
+    const at: ?usize = if (holder) |h| std.mem.findScalar(*AttachedSession, sessions, h).? else null;
+    switch (stage) {
+        .request => {
+            var i = at orelse sessions.len;
+            while (i > 0) {
+                i -= 1;
+                if (pausesAt(sessions[i], target, stage, transfer)) return sessions[i];
+            }
+        },
+        .response, .auth => {
+            var i = if (at) |a| a + 1 else 0;
+            while (i < sessions.len) : (i += 1) {
+                if (pausesAt(sessions[i], target, stage, transfer)) return sessions[i];
+            }
+        },
     }
+    return null;
+}
 
-    // We keep it around to wait for modifications to the request.
-    // TODO: What to do when receiving replies for a previous frame's requests?
+fn pausesAt(attached: *const AttachedSession, target: *const CDP.Target, stage: Stage, transfer: *const HttpClient.Transfer) bool {
+    if (attached.target != target) {
+        return false;
+    }
+    const state = if (attached.fetch) |*state| state else return false;
+    const req = &transfer.req;
+    return switch (stage) {
+        .request => state.matches(.Request, req.url, req.resource_type),
+        // continueRequest's interceptResponse overrides the patterns for this hop.
+        .response => transfer._intercept_response orelse state.matches(.Response, req.url, req.resource_type),
+        // Auth challenges are only surfaced for requests the patterns select.
+        .auth => state.handle_auth and state.matches(.Request, req.url, req.resource_type),
+    };
+}
 
-    const intercept_id = try target.intercept_state.put(transfer.id);
-    errdefer _ = target.intercept_state.remove(intercept_id);
+// Pauses `transfer` at `attached` under a new intercept id and tells it.
+fn pauseAt(arena: Allocator, target: *CDP.Target, attached: *AttachedSession, stage: Stage, transfer: *HttpClient.Transfer) !void {
+    const state = &attached.fetch.?;
+    const intercept_id = target.next_intercept_id;
+    target.next_intercept_id +%= 1;
+    try state.paused.put(state.allocator, intercept_id, transfer.id);
+    errdefer _ = state.paused.swapRemove(intercept_id);
 
-    try target.cdp.sendEvent("Fetch.requestPaused", .{
-        .requestId = &id.toInterceptId(intercept_id),
-        .frameId = &id.toFrameId(transfer.req.frame_id),
-        .request = network.RequestWriter.init(arena, transfer, target.network_limits.post_data),
-        .resourceType = fetchResourceType(transfer.req.resource_type),
-        .networkId = &id.toRequestId(transfer), // matches the Network REQ-ID
-    }, .{ .session_id = session_id });
+    const request_id = &id.toInterceptId(intercept_id);
+    const frame_id = &id.toFrameId(transfer.req.frame_id);
+    const request = network.RequestWriter.init(arena, transfer, target.network_limits.post_data);
+    const resource_type = fetchResourceType(transfer.req.resource_type);
+    const network_id = &id.toRequestId(transfer); // matches the Network REQ-ID
+    switch (stage) {
+        .request => try target.cdp.sendEvent("Fetch.requestPaused", .{
+            .requestId = request_id,
+            .frameId = frame_id,
+            .request = request,
+            .resourceType = resource_type,
+            .networkId = network_id,
+        }, .{ .session_id = attached.id }),
+        // The stage is told by the fields present: a network failure carries
+        // responseErrorReason, a response (final or redirect) its status and headers.
+        .response => switch (transfer._response_pause) {
+            .failed => |failure| try target.cdp.sendEvent("Fetch.requestPaused", .{
+                .requestId = request_id,
+                .frameId = frame_id,
+                .request = request,
+                .resourceType = resource_type,
+                .responseErrorReason = cdpErrorReason(failure.err),
+                .networkId = network_id,
+            }, .{ .session_id = attached.id }),
+            .final, .cached, .redirect => {
+                const head = transfer.res.header orelse return error.MissingResponseHead;
+                try target.cdp.sendEvent("Fetch.requestPaused", .{
+                    .requestId = request_id,
+                    .frameId = frame_id,
+                    .request = request,
+                    .resourceType = resource_type,
+                    .responseStatusCode = head.status,
+                    .responseStatusText = SafeString.wrap(transfer.statusText() orelse ""),
+                    .responseHeaders = HeaderEntriesWriter{ .headers = transfer.responseHeaders() },
+                    .networkId = network_id,
+                }, .{ .session_id = attached.id });
+            },
+        },
+        .auth => {
+            const challenge = transfer._auth_challenge orelse return error.NullAuthChallenge;
+            try target.cdp.sendEvent("Fetch.authRequired", .{
+                .requestId = request_id,
+                .frameId = frame_id,
+                .request = request,
+                .resourceType = resource_type,
+                .authChallenge = .{
+                    .origin = "", // TODO get origin, could be the proxy address for example.
+                    .source = if (challenge.source) |src| (if (src == .server) "Server" else "Proxy") else "",
+                    .scheme = if (challenge.scheme) |scheme| (if (scheme == .digest) "digest" else "basic") else "",
+                    .realm = challenge.realm orelse "",
+                },
+                .networkId = network_id,
+            }, .{ .session_id = attached.id });
+        },
+    }
 
     log.debug(.cdp, "request intercept", .{
         .state = "paused",
+        .stage = stage,
         .id = transfer.id,
         .url = transfer.req.url,
+        .session_id = attached.id,
     });
-    // Await either continueRequest, failRequest or fulfillRequest
+}
 
+// `holder` let go of `transfer`: it continued it, disabled Fetch or detached.
+// The request pauses at the next session, else it goes on. Like Chrome, an
+// auth challenge never moves to another session: it gets the Default answer,
+// which delivers the 401/407.
+fn handOn(arena: Allocator, target: *CDP.Target, holder: *AttachedSession, stage: Stage, transfer: *HttpClient.Transfer) !void {
+    if (stage != .auth) {
+        if (nextSession(target, stage, transfer, holder)) |next| {
+            return pauseAt(arena, target, next, stage, transfer);
+        }
+    }
+    const client = &target.cdp.browser.http_client;
+    return switch (stage) {
+        .request => client.continueIntercepted(transfer),
+        .response => client.continueInterceptedResponse(transfer),
+        .auth => client.cancelAuthChallenge(transfer),
+    };
+}
+
+// `attached` disabled Fetch or is detaching: Fetch goes off for it, and each
+// request paused at it moves on as if it had continued it. It still has its
+// place in attach order here, so the walk resumes after it.
+pub fn release(target: *CDP.Target, attached: *AttachedSession) void {
+    var state = attached.fetch orelse return;
+    attached.fetch = null;
+    defer state.deinit();
+
+    const arena = target.bc.acquireNotificationArena();
+    defer target.bc.releaseNotificationArena();
+    const client = &target.cdp.browser.http_client;
+    for (state.paused.values()) |transfer_id| {
+        const transfer = pausedTransfer(client, transfer_id) orelse continue;
+        handOn(arena, target, attached, stageOf(transfer), transfer) catch |err| {
+            log.err(.cdp, "release intercept", .{ .id = transfer_id, .err = err });
+        };
+    }
+}
+
+// The session is freed with its page (Target.close, disposeBrowserContext):
+// the requests paused at it are cancelled with the page.
+pub fn cancel(state: *FetchState, client: *HttpClient) void {
+    for (state.paused.values()) |transfer_id| {
+        const transfer = pausedTransfer(client, transfer_id) orelse continue;
+        transfer.abortParked(error.ClientDisconnect);
+    }
+    state.deinit();
+}
+
+pub fn requestIntercept(arena: Allocator, target: *CDP.Target, intercept: *const Notification.RequestIntercept) !void {
+    const transfer = intercept.transfer;
+    // With no session to pause it, wait_for_interception stays false: the
+    // request proceeds untouched.
+    const attached = nextSession(target, .request, transfer, null) orelse return;
+    // TODO: What to do when receiving replies for a previous frame's requests?
+    try pauseAt(arena, target, attached, .request, transfer);
+    // Await continueRequest, failRequest or fulfillRequest
     intercept.wait_for_interception.* = true;
 }
 
 pub fn responseIntercept(arena: Allocator, target: *CDP.Target, intercept: *const Notification.ResponseIntercept) !void {
-    const session_id = target.fetch_session_id orelse return;
-
     const transfer = intercept.transfer;
-    // continueRequest's interceptResponse overrides the patterns for this hop.
-    const pause = transfer._intercept_response orelse target.intercept_state.matches(.Response, transfer.req.url, transfer.req.resource_type);
-    if (pause == false) {
-        // Leaves wait_for_interception false: the response is delivered untouched.
-        return;
-    }
-
-    const intercept_id = try target.intercept_state.put(transfer.id);
-    errdefer _ = target.intercept_state.remove(intercept_id);
-
-    // The stage is told by the fields present: a network failure carries
-    // responseErrorReason, a response (final or redirect) its status and headers.
-    switch (transfer._response_pause) {
-        .failed => |failure| try target.cdp.sendEvent("Fetch.requestPaused", .{
-            .requestId = &id.toInterceptId(intercept_id),
-            .frameId = &id.toFrameId(transfer.req.frame_id),
-            .request = network.RequestWriter.init(arena, transfer, target.network_limits.post_data),
-            .resourceType = fetchResourceType(transfer.req.resource_type),
-            .responseErrorReason = cdpErrorReason(failure.err),
-            .networkId = &id.toRequestId(transfer), // matches the Network REQ-ID
-        }, .{ .session_id = session_id }),
-        .final, .cached, .redirect => {
-            const head = transfer.res.header orelse return error.MissingResponseHead;
-            try target.cdp.sendEvent("Fetch.requestPaused", .{
-                .requestId = &id.toInterceptId(intercept_id),
-                .frameId = &id.toFrameId(transfer.req.frame_id),
-                .request = network.RequestWriter.init(arena, transfer, target.network_limits.post_data),
-                .resourceType = fetchResourceType(transfer.req.resource_type),
-                .responseStatusCode = head.status,
-                .responseStatusText = SafeString.wrap(transfer.statusText() orelse ""),
-                .responseHeaders = HeaderEntriesWriter{ .headers = transfer.responseHeaders() },
-                .networkId = &id.toRequestId(transfer), // matches the Network REQ-ID
-            }, .{ .session_id = session_id });
-        },
-    }
-
-    log.debug(.cdp, "response intercept", .{
-        .state = "paused",
-        .id = transfer.id,
-        .url = transfer.req.url,
-        .pause = std.meta.activeTag(transfer._response_pause),
-    });
+    // With no session to pause it, the response is delivered untouched.
+    const attached = nextSession(target, .response, transfer, null) orelse return;
+    try pauseAt(arena, target, attached, .response, transfer);
     // Await continueResponse, continueRequest, fulfillRequest or failRequest
-
     intercept.wait_for_interception.* = true;
 }
 
@@ -224,13 +335,26 @@ const HeaderEntriesWriter = struct {
     }
 };
 
-// The transfer a response-stage intercept id holds, left in the intercept
-// state. Null when the id is unknown, the transfer is gone, or the pause is
+// The transfer id of the request paused at `attached` under `intercept_id`.
+// Another session's intercept id is as unknown as a made-up one.
+fn pausedGet(attached: *const AttachedSession, intercept_id: u32) ?u32 {
+    const state = if (attached.fetch) |*state| state else return null;
+    return state.paused.get(intercept_id);
+}
+
+// The same, and the request is no longer paused at `attached`.
+fn pausedTake(attached: *AttachedSession, intercept_id: u32) ?u32 {
+    const state = if (attached.fetch) |*state| state else return null;
+    const entry = state.paused.fetchSwapRemove(intercept_id) orelse return null;
+    return entry.value;
+}
+
+// The transfer a response-stage intercept id holds at `attached`, left
+// paused. Null when the id is unknown, the transfer is gone, or the pause is
 // not at the response stage.
-fn pausedResponse(target: *CDP.Target, request_id: []const u8) !?*HttpClient.Transfer {
-    const intercept_id = try idFromRequestId(request_id);
-    const transfer_id = target.intercept_state.get(intercept_id) orelse return null;
-    const transfer = target.cdp.browser.http_client.findTransfer(transfer_id) orelse return null;
+fn pausedResponse(attached: *AttachedSession, intercept_id: u32) ?*HttpClient.Transfer {
+    const transfer_id = pausedGet(attached, intercept_id) orelse return null;
+    const transfer = attached.target.cdp.browser.http_client.findTransfer(transfer_id) orelse return null;
     if (transfer.state != .parked or transfer.state.parked != .intercept_response) {
         return null;
     }
@@ -259,7 +383,7 @@ fn pausedTransfer(client: *HttpClient, transfer_id: u32) ?*HttpClient.Transfer {
 }
 
 fn continueResponse(cmd: *CDP.Command) !void {
-    const target = try cmd.target();
+    const attached = try commandSession(cmd);
     const params = (try cmd.params(struct {
         requestId: []const u8, // "INT-{d}"
         responseCode: ?u16 = null,
@@ -273,10 +397,11 @@ fn continueResponse(cmd: *CDP.Command) !void {
         return error.NotImplemented;
     }
 
-    const transfer = (try pausedResponse(target, params.requestId)) orelse {
+    const intercept_id = try idFromRequestId(params.requestId);
+    const transfer = pausedResponse(attached, intercept_id) orelse {
         return cmd.sendError(-32000, "Invalid InterceptionId.", .{});
     };
-    _ = target.intercept_state.remove(try idFromRequestId(params.requestId));
+    _ = pausedTake(attached, intercept_id);
 
     log.debug(.cdp, "response intercept", .{
         .state = "continue",
@@ -284,18 +409,18 @@ fn continueResponse(cmd: *CDP.Command) !void {
         .url = transfer.req.url,
     });
 
-    try target.cdp.browser.http_client.continueInterceptedResponse(transfer);
+    try handOn(cmd.arena, attached.target, attached, .response, transfer);
     return cmd.sendResult(null, .{});
 }
 
 fn getResponseBody(cmd: *CDP.Command) !void {
-    const target = try cmd.target();
+    const attached = try commandSession(cmd);
     const params = (try cmd.params(struct {
         requestId: []const u8, // "INT-{d}"
     })) orelse return error.InvalidParams;
 
     const no_body = "Can only get response body on requests captured after headers received.";
-    const transfer = (try pausedResponse(target, params.requestId)) orelse {
+    const transfer = pausedResponse(attached, try idFromRequestId(params.requestId)) orelse {
         return cmd.sendError(-32000, no_body, .{});
     };
     const body = switch (transfer._response_pause) {
@@ -310,7 +435,8 @@ fn getResponseBody(cmd: *CDP.Command) !void {
 }
 
 fn continueRequest(cmd: *CDP.Command) !void {
-    const target = try cmd.target();
+    const attached = try commandSession(cmd);
+    const target = attached.target;
     const params = (try cmd.params(struct {
         requestId: []const u8, // INT-{d}"
         url: ?[]const u8 = null,
@@ -320,23 +446,21 @@ fn continueRequest(cmd: *CDP.Command) !void {
         interceptResponse: ?bool = null,
     })) orelse return error.InvalidParams;
 
-    if (try pausedResponse(target, params.requestId)) |transfer| {
+    const intercept_id = try idFromRequestId(params.requestId);
+    if (pausedResponse(attached, intercept_id)) |transfer| {
         // The request has already been sent: like Chrome, its overrides are
         // ignored, except that a url on a redirect replaces its Location.
         if (params.url) |url| switch (transfer._response_pause) {
             .redirect => transfer._response_pause = .{ .redirect = try transfer.arena.dupe(u8, url) },
             else => {},
         };
-        _ = target.intercept_state.remove(try idFromRequestId(params.requestId));
-        try target.cdp.browser.http_client.continueInterceptedResponse(transfer);
+        _ = pausedTake(attached, intercept_id);
+        try handOn(cmd.arena, target, attached, .response, transfer);
         return cmd.sendResult(null, .{});
     }
 
     const client = &target.cdp.browser.http_client;
-    var intercept_state = &target.intercept_state;
-    const intercept_id = try idFromRequestId(params.requestId);
-
-    const transfer_id = intercept_state.remove(intercept_id) orelse return error.RequestNotFound;
+    const transfer_id = pausedTake(attached, intercept_id) orelse return error.RequestNotFound;
     // Transfer may have been destroyed out-of-band between pause and now
     // (e.g. frame shutdown). Treat as a no-op rather than an error — the CDP
     // client's view of "this request still exists" is just stale.
@@ -377,7 +501,12 @@ fn continueRequest(cmd: *CDP.Command) !void {
         transfer._intercept_response = intercept_response;
     }
 
-    try client.continueIntercepted(transfer);
+    // Only a request-stage pause moves on to the next session.
+    if (transfer.state.parked == .intercept_request) {
+        try handOn(cmd.arena, target, attached, .request, transfer);
+    } else {
+        try client.continueIntercepted(transfer);
+    }
     return cmd.sendResult(null, .{});
 }
 
@@ -389,7 +518,7 @@ const AuthChallengeResponse = enum {
 };
 
 fn continueWithAuth(cmd: *CDP.Command) !void {
-    const target = try cmd.target();
+    const attached = try commandSession(cmd);
     const params = (try cmd.params(struct {
         requestId: []const u8, // "INT-{d}"
         authChallengeResponse: struct {
@@ -399,13 +528,12 @@ fn continueWithAuth(cmd: *CDP.Command) !void {
         },
     })) orelse return error.InvalidParams;
 
-    const client = &target.cdp.browser.http_client;
-    var intercept_state = &target.intercept_state;
+    const client = &attached.target.cdp.browser.http_client;
     const intercept_id = try idFromRequestId(params.requestId);
 
-    const transfer_id = intercept_state.get(intercept_id) orelse return error.RequestNotFound;
+    const transfer_id = pausedGet(attached, intercept_id) orelse return error.RequestNotFound;
     const transfer = client.findTransfer(transfer_id) orelse {
-        _ = intercept_state.remove(intercept_id);
+        _ = pausedTake(attached, intercept_id);
         log.debug(.cdp, "intercept lookup miss", .{ .id = transfer_id, .op = "auth" });
         return cmd.sendResult(null, .{});
     };
@@ -414,7 +542,7 @@ fn continueWithAuth(cmd: *CDP.Command) !void {
     if (transfer.state != .parked or transfer.state.parked != .intercept_auth) {
         return cmd.sendError(-32000, "Invalid InterceptionId.", .{});
     }
-    _ = intercept_state.remove(intercept_id);
+    _ = pausedTake(attached, intercept_id);
 
     log.debug(.cdp, "request intercept", .{
         .state = "continue with auth",
@@ -449,7 +577,7 @@ fn continueWithAuth(cmd: *CDP.Command) !void {
 }
 
 fn fulfillRequest(cmd: *CDP.Command) !void {
-    const target = try cmd.target();
+    const attached = try commandSession(cmd);
 
     const params = (try cmd.params(struct {
         requestId: []const u8, // "INT-{d}"
@@ -465,11 +593,10 @@ fn fulfillRequest(cmd: *CDP.Command) !void {
         return error.NotImplemented;
     }
 
-    const client = &target.cdp.browser.http_client;
-    var intercept_state = &target.intercept_state;
+    const client = &attached.target.cdp.browser.http_client;
     const intercept_id = try idFromRequestId(params.requestId);
 
-    const transfer_id = intercept_state.remove(intercept_id) orelse return error.RequestNotFound;
+    const transfer_id = pausedTake(attached, intercept_id) orelse return error.RequestNotFound;
     const transfer = pausedTransfer(client, transfer_id) orelse {
         log.debug(.cdp, "intercept lookup miss", .{ .id = transfer_id, .op = "fulfill" });
         return cmd.sendResult(null, .{});
@@ -496,17 +623,16 @@ fn fulfillRequest(cmd: *CDP.Command) !void {
 }
 
 fn failRequest(cmd: *CDP.Command) !void {
-    const target = try cmd.target();
+    const attached = try commandSession(cmd);
     const params = (try cmd.params(struct {
         requestId: []const u8, // "INT-{d}"
         errorReason: network.ErrorReason,
     })) orelse return error.InvalidParams;
 
-    const client = &target.cdp.browser.http_client;
-    var intercept_state = &target.intercept_state;
+    const client = &attached.target.cdp.browser.http_client;
     const intercept_id = try idFromRequestId(params.requestId);
 
-    const transfer_id = intercept_state.remove(intercept_id) orelse return error.RequestNotFound;
+    const transfer_id = pausedTake(attached, intercept_id) orelse return error.RequestNotFound;
     const transfer = pausedTransfer(client, transfer_id) orelse {
         log.debug(.cdp, "intercept lookup miss", .{ .id = transfer_id, .op = "fail" });
         return cmd.sendResult(null, .{});
@@ -524,45 +650,10 @@ fn failRequest(cmd: *CDP.Command) !void {
 }
 
 pub fn requestAuthRequired(arena: Allocator, target: *CDP.Target, intercept: *const Notification.RequestAuthRequired) !void {
-    const session_id = target.fetch_session_id orelse return;
-
-    // Auth challenges are only surfaced for requests the patterns select.
     const transfer = intercept.transfer;
-    if (!target.intercept_state.matches(.Request, transfer.req.url, transfer.req.resource_type)) {
-        return;
-    }
-
-    // We keep it around to wait for modifications to the request.
-    // NOTE: we assume whomever created the request created it with a lifetime of the Page.
-    // TODO: What to do when receiving replies for a previous frame's requests?
-
-    const intercept_id = try target.intercept_state.put(transfer.id);
-    errdefer _ = target.intercept_state.remove(intercept_id);
-    const request = &transfer.req;
-
-    const challenge = transfer._auth_challenge orelse return error.NullAuthChallenge;
-
-    try target.cdp.sendEvent("Fetch.authRequired", .{
-        .requestId = &id.toInterceptId(intercept_id),
-        .frameId = &id.toFrameId(request.frame_id),
-        .request = network.RequestWriter.init(arena, transfer, target.network_limits.post_data),
-        .resourceType = fetchResourceType(request.resource_type),
-        .authChallenge = .{
-            .origin = "", // TODO get origin, could be the proxy address for example.
-            .source = if (challenge.source) |s| (if (s == .server) "Server" else "Proxy") else "",
-            .scheme = if (challenge.scheme) |s| (if (s == .digest) "digest" else "basic") else "",
-            .realm = challenge.realm orelse "",
-        },
-        .networkId = &id.toRequestId(transfer),
-    }, .{ .session_id = session_id });
-
-    log.debug(.cdp, "request auth required", .{
-        .state = "paused",
-        .id = transfer.id,
-        .url = transfer.req.url,
-    });
+    const attached = nextSession(target, .auth, transfer, null) orelse return;
+    try pauseAt(arena, target, attached, .auth, transfer);
     // Await continueWithAuth
-
     intercept.wait_for_interception.* = true;
 }
 
@@ -581,7 +672,7 @@ fn cdpErrorReason(err: anyerror) network.ErrorReason {
 }
 
 fn fetchResourceType(resource_type: HttpClient.Request.ResourceType) []const u8 {
-    return @tagName(InterceptState.cdpResourceType(resource_type));
+    return @tagName(FetchState.cdpResourceType(resource_type));
 }
 
 // Get u32 from requestId which is formatted as: "INT-{d}"
@@ -592,17 +683,18 @@ fn idFromRequestId(request_id: []const u8) !u32 {
     return std.fmt.parseInt(u32, request_id[4..], 10) catch return error.InvalidParams;
 }
 
-// Stored in CDP. Holds the `Fetch.enable` patterns and maps intercept ids to
-// *transfer ids* (not *Transfer pointers) of paused transfers waiting for CDP
-// continueRequest/fulfillRequest/failRequest/continueWithAuth. Anyone resolving
-// an entry must look the transfer up via `Client.findTransfer(id)` — if the
-// transfer has been destroyed out-of-band (e.g. frame shutdown), the lookup
-// returns null.
-pub const InterceptState = struct {
+// A session's Fetch.enable: its patterns, whether it handles auth challenges,
+// and the requests paused at it. `paused` maps intercept ids to *transfer ids*
+// (not *Transfer pointers) of paused transfers waiting for CDP
+// continueRequest/continueResponse/fulfillRequest/failRequest/continueWithAuth.
+// Anyone resolving an entry must look the transfer up via
+// `Client.findTransfer(id)` — if the transfer has been destroyed out-of-band
+// (e.g. frame shutdown), the lookup returns null.
+pub const FetchState = struct {
     allocator: Allocator,
-    next_id: u32 = 1,
-    waiting: std.AutoArrayHashMapUnmanaged(u32, u32),
     patterns: []const Pattern = &.{},
+    handle_auth: bool = false,
+    paused: std.AutoArrayHashMapUnmanaged(u32, u32) = .empty,
 
     const Pattern = struct {
         url: []const u8,
@@ -610,41 +702,16 @@ pub const InterceptState = struct {
         stage: RequestStage,
     };
 
-    pub fn init(allocator: Allocator) !InterceptState {
-        return .{
-            .waiting = .empty,
-            .allocator = allocator,
-        };
+    pub fn init(allocator: Allocator) FetchState {
+        return .{ .allocator = allocator };
     }
 
-    pub fn put(self: *InterceptState, transfer_id: u32) !u32 {
-        const intercept_id = self.next_id;
-        try self.waiting.put(self.allocator, intercept_id, transfer_id);
-        self.next_id +%= 1;
-        return intercept_id;
-    }
-
-    // The transfer id an intercept id holds, leaving the entry in place.
-    pub fn get(self: *const InterceptState, intercept_id: u32) ?u32 {
-        return self.waiting.get(intercept_id);
-    }
-
-    // Returns the transfer id if the intercept id was present and removed.
-    pub fn remove(self: *InterceptState, intercept_id: u32) ?u32 {
-        const entry = self.waiting.fetchSwapRemove(intercept_id) orelse return null;
-        return entry.value;
-    }
-
-    pub fn deinit(self: *InterceptState) void {
+    pub fn deinit(self: *FetchState) void {
         self.clearPatterns();
-        self.waiting.deinit(self.allocator);
+        self.paused.deinit(self.allocator);
     }
 
-    pub fn pendingIntercepts(self: *const InterceptState) []u32 {
-        return self.waiting.values();
-    }
-
-    pub fn setPatterns(self: *InterceptState, patterns: ?[]const RequestPattern) !void {
+    pub fn setPatterns(self: *FetchState, patterns: ?[]const RequestPattern) !void {
         self.clearPatterns();
 
         const source: []const RequestPattern = patterns orelse &.{.{}};
@@ -668,7 +735,7 @@ pub const InterceptState = struct {
         self.patterns = owned;
     }
 
-    pub fn clearPatterns(self: *InterceptState) void {
+    pub fn clearPatterns(self: *FetchState) void {
         for (self.patterns) |pattern| {
             self.allocator.free(pattern.url);
         }
@@ -676,7 +743,7 @@ pub const InterceptState = struct {
         self.patterns = &.{};
     }
 
-    pub fn matches(self: *const InterceptState, stage: RequestStage, url: []const u8, resource_type: HttpClient.Request.ResourceType) bool {
+    pub fn matches(self: *const FetchState, stage: RequestStage, url: []const u8, resource_type: HttpClient.Request.ResourceType) bool {
         for (self.patterns) |pattern| {
             if (pattern.stage != stage) {
                 continue;
@@ -778,15 +845,15 @@ test "cdp.Fetch: interception events belong to the enabling session" {
         .session_id = "SID-PRIMARY",
         .target_id = "TID-000000000B".*,
     });
-    const target = try testing.firstTarget(bc);
-    _ = try bc.attachSession(target, "SID-AUX", null);
+    const aux = try bc.attachSession(try testing.firstTarget(bc), "SID-AUX", null);
+    const primary = bc.attached_sessions.get("SID-PRIMARY").?;
 
     try ctx.processMessage(.{
         .id = 1,
         .method = "Fetch.enable",
         .sessionId = "SID-AUX",
     });
-    try testing.expect(std.mem.eql(u8, "SID-AUX", target.fetch_session_id.?));
+    try testing.expect(aux.fetch != null and primary.fetch == null);
     try ctx.expectSentResult(null, .{ .id = 1, .session_id = "SID-AUX" });
 
     try ctx.processMessage(.{
@@ -794,72 +861,56 @@ test "cdp.Fetch: interception events belong to the enabling session" {
         .method = "Fetch.disable",
         .sessionId = "SID-PRIMARY",
     });
-    try testing.expect(std.mem.eql(u8, "SID-AUX", target.fetch_session_id.?));
+    try testing.expect(aux.fetch != null and primary.fetch == null);
 
     try ctx.processMessage(.{
         .id = 3,
         .method = "Fetch.disable",
         .sessionId = "SID-AUX",
     });
-    try testing.expectEqual(null, target.fetch_session_id);
-}
-
-test "cdp.Fetch: InterceptState issues a fresh id per pause" {
-    var state = try InterceptState.init(testing.allocator);
-    defer state.deinit();
-
-    const first = try state.put(7);
-    const second = try state.put(7);
-    try testing.expectEqual(false, first == second);
-    try testing.expectEqual(2, state.pendingIntercepts().len);
-    try testing.expectEqual(7, state.pendingIntercepts()[0]);
-
-    try testing.expectEqual(7, state.remove(first).?);
-    try testing.expectEqual(null, state.remove(first));
-    try testing.expectEqual(7, state.remove(second).?);
-    try testing.expectEqual(null, state.remove(second));
+    try testing.expect(aux.fetch == null and primary.fetch == null);
 }
 
 test "cdp.Fetch: wildcardMatch" {
     // exact, case-sensitive
-    try testing.expect(InterceptState.wildcardMatch("http://h/a/b", "http://h/a/b"));
-    try testing.expectEqual(false, InterceptState.wildcardMatch("http://h/a/b", "http://h/a/bc"));
-    try testing.expectEqual(false, InterceptState.wildcardMatch("http://h/a/b", "http://H/a/b"));
+    try testing.expect(FetchState.wildcardMatch("http://h/a/b", "http://h/a/b"));
+    try testing.expectEqual(false, FetchState.wildcardMatch("http://h/a/b", "http://h/a/bc"));
+    try testing.expectEqual(false, FetchState.wildcardMatch("http://h/a/b", "http://H/a/b"));
 
     // '*' = zero or more
-    try testing.expect(InterceptState.wildcardMatch("*", ""));
-    try testing.expect(InterceptState.wildcardMatch("*", "http://h/"));
-    try testing.expect(InterceptState.wildcardMatch("**a", "a"));
-    try testing.expect(InterceptState.wildcardMatch("a*", "a"));
-    try testing.expectEqual(false, InterceptState.wildcardMatch("a*", ""));
-    try testing.expect(InterceptState.wildcardMatch("*://*/api/*", "http://127.0.0.1:18086/api/get?pageSize=1"));
-    try testing.expect(InterceptState.wildcardMatch("*://*/api/*", "http://127.0.0.1:18086/api/post"));
-    try testing.expectEqual(false, InterceptState.wildcardMatch("*://*/api/*", "http://127.0.0.1:18086/"));
-    try testing.expectEqual(false, InterceptState.wildcardMatch("*://*/api/*", "http://127.0.0.1:18086/apiary"));
-    try testing.expect(InterceptState.wildcardMatch("*api*", "http://h/api/x"));
-    try testing.expectEqual(false, InterceptState.wildcardMatch("*api*", "http://h/index.html"));
+    try testing.expect(FetchState.wildcardMatch("*", ""));
+    try testing.expect(FetchState.wildcardMatch("*", "http://h/"));
+    try testing.expect(FetchState.wildcardMatch("**a", "a"));
+    try testing.expect(FetchState.wildcardMatch("a*", "a"));
+    try testing.expectEqual(false, FetchState.wildcardMatch("a*", ""));
+    try testing.expect(FetchState.wildcardMatch("*://*/api/*", "http://127.0.0.1:18086/api/get?pageSize=1"));
+    try testing.expect(FetchState.wildcardMatch("*://*/api/*", "http://127.0.0.1:18086/api/post"));
+    try testing.expectEqual(false, FetchState.wildcardMatch("*://*/api/*", "http://127.0.0.1:18086/"));
+    try testing.expectEqual(false, FetchState.wildcardMatch("*://*/api/*", "http://127.0.0.1:18086/apiary"));
+    try testing.expect(FetchState.wildcardMatch("*api*", "http://h/api/x"));
+    try testing.expectEqual(false, FetchState.wildcardMatch("*api*", "http://h/index.html"));
     // backtracking past a greedy star
-    try testing.expect(InterceptState.wildcardMatch("*a*b?c", "xxaxxbYc"));
-    try testing.expectEqual(false, InterceptState.wildcardMatch("*a*b?c", "xxaxxbc"));
+    try testing.expect(FetchState.wildcardMatch("*a*b?c", "xxaxxbYc"));
+    try testing.expectEqual(false, FetchState.wildcardMatch("*a*b?c", "xxaxxbc"));
 
     // '?' = exactly one
-    try testing.expect(InterceptState.wildcardMatch("http://h/?.json", "http://h/a.json"));
-    try testing.expectEqual(false, InterceptState.wildcardMatch("http://h/?.json", "http://h/ab.json"));
-    try testing.expectEqual(false, InterceptState.wildcardMatch("http://h/?.json", "http://h/.json"));
-    try testing.expectEqual(false, InterceptState.wildcardMatch("a?", "a"));
+    try testing.expect(FetchState.wildcardMatch("http://h/?.json", "http://h/a.json"));
+    try testing.expectEqual(false, FetchState.wildcardMatch("http://h/?.json", "http://h/ab.json"));
+    try testing.expectEqual(false, FetchState.wildcardMatch("http://h/?.json", "http://h/.json"));
+    try testing.expectEqual(false, FetchState.wildcardMatch("a?", "a"));
 
     // '\' escapes the next character; a trailing '\' is literal
-    try testing.expect(InterceptState.wildcardMatch("http://h/a\\?b=1", "http://h/a?b=1"));
-    try testing.expectEqual(false, InterceptState.wildcardMatch("http://h/a\\?b=1", "http://h/aXb=1"));
-    try testing.expect(InterceptState.wildcardMatch("http://h/\\*", "http://h/*"));
-    try testing.expectEqual(false, InterceptState.wildcardMatch("http://h/\\*", "http://h/x"));
-    try testing.expect(InterceptState.wildcardMatch("*\\\\", "a\\"));
-    try testing.expect(InterceptState.wildcardMatch("abc\\", "abc\\"));
-    try testing.expectEqual(false, InterceptState.wildcardMatch("abc\\", "abc"));
+    try testing.expect(FetchState.wildcardMatch("http://h/a\\?b=1", "http://h/a?b=1"));
+    try testing.expectEqual(false, FetchState.wildcardMatch("http://h/a\\?b=1", "http://h/aXb=1"));
+    try testing.expect(FetchState.wildcardMatch("http://h/\\*", "http://h/*"));
+    try testing.expectEqual(false, FetchState.wildcardMatch("http://h/\\*", "http://h/x"));
+    try testing.expect(FetchState.wildcardMatch("*\\\\", "a\\"));
+    try testing.expect(FetchState.wildcardMatch("abc\\", "abc\\"));
+    try testing.expectEqual(false, FetchState.wildcardMatch("abc\\", "abc"));
 }
 
-test "cdp.Fetch: InterceptState patterns" {
-    var state = try InterceptState.init(testing.allocator);
+test "cdp.Fetch: FetchState patterns" {
+    var state = FetchState.init(testing.allocator);
     defer state.deinit();
 
     // disabled: nothing is paused
@@ -912,29 +963,28 @@ test "cdp.Fetch: enable compiles patterns, disable clears them" {
         .sessionId = "SID-P",
     });
     try ctx.expectSentResult(null, .{ .id = 1, .session_id = "SID-P" });
-    const target = try testing.firstTarget(bc);
-    try testing.expectEqual(2, target.intercept_state.patterns.len);
-    try testing.expect(target.intercept_state.matches(.Request, "http://h/json/a", .fetch));
-    try testing.expect(target.intercept_state.matches(.Request, "http://h/json/a", .xhr));
-    try testing.expectEqual(false, target.intercept_state.matches(.Request, "http://h/json/a", .script));
-    try testing.expect(target.intercept_state.matches(.Request, "http://h/exact", .xhr));
-    try testing.expectEqual(false, target.intercept_state.matches(.Request, "http://h/", .document));
+    const session = bc.attached_sessions.get("SID-P").?;
+    try testing.expectEqual(2, session.fetch.?.patterns.len);
+    try testing.expect(session.fetch.?.matches(.Request, "http://h/json/a", .fetch));
+    try testing.expect(session.fetch.?.matches(.Request, "http://h/json/a", .xhr));
+    try testing.expectEqual(false, session.fetch.?.matches(.Request, "http://h/json/a", .script));
+    try testing.expect(session.fetch.?.matches(.Request, "http://h/exact", .xhr));
+    try testing.expectEqual(false, session.fetch.?.matches(.Request, "http://h/", .document));
 
     // re-enable without patterns = catch-all
     try ctx.processMessage(.{ .id = 2, .method = "Fetch.enable", .sessionId = "SID-P" });
     try ctx.expectSentResult(null, .{ .id = 2, .session_id = "SID-P" });
-    try testing.expect(target.intercept_state.matches(.Request, "http://h/", .document));
+    try testing.expect(session.fetch.?.matches(.Request, "http://h/", .document));
 
     // explicit empty list = pause nothing; rejected when auth handling is on
     try ctx.processMessage(.{ .id = 3, .method = "Fetch.enable", .params = .{ .patterns = .{} }, .sessionId = "SID-P" });
     try ctx.expectSentResult(null, .{ .id = 3, .session_id = "SID-P" });
-    try testing.expectEqual(false, target.intercept_state.matches(.Request, "http://h/", .document));
+    try testing.expectEqual(false, session.fetch.?.matches(.Request, "http://h/", .document));
     try ctx.processMessage(.{ .id = 4, .method = "Fetch.enable", .params = .{ .patterns = .{}, .handleAuthRequests = true }, .sessionId = "SID-P" });
     try ctx.expectSentError(-32602, "Can't specify empty patterns with handleAuth set", .{ .id = 4 });
 
     try ctx.processMessage(.{ .id = 5, .method = "Fetch.disable", .sessionId = "SID-P" });
-    try testing.expectEqual(0, target.intercept_state.patterns.len);
-    try testing.expectEqual(false, target.intercept_state.matches(.Request, "http://h/", .document));
+    try testing.expect(session.fetch == null);
 }
 
 // Response-stage tests drive real requests against the test server and read

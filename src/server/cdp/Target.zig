@@ -50,7 +50,6 @@ const Allocator = std.mem.Allocator;
 const BrowserContext = CDP.BrowserContext;
 const AttachedSession = BrowserContext.AttachedSession;
 const IsolatedWorld = CDP.IsolatedWorld;
-const InterceptState = fetch.InterceptState;
 
 const Target = @This();
 
@@ -164,8 +163,9 @@ next_script_id: u32 = 1,
 // Extra headers to add to all requests.
 extra_headers: std.ArrayList(http.Header) = .empty,
 
-intercept_state: InterceptState,
-fetch_session_id: ?[]const u8 = null,
+// Fetch pause ids are per target: each pause of a request, at any of the
+// target's sessions, gets the next one.
+next_intercept_id: u32 = 1,
 
 // Request bodies retained for Network.getRequestPostData, which can be
 // called after the transfer is gone. Capped at max_post_data_size.
@@ -204,7 +204,6 @@ pub fn init(bc: *BrowserContext, group_id: js.Inspector.GroupId) !*Target {
         .frame_arena = .init(allocator),
         .node_registry = .init(allocator),
         .node_search_list = undefined,
-        .intercept_state = try .init(allocator),
     };
     self.node_search_list = .init(allocator, &self.node_registry);
     return self;
@@ -213,15 +212,6 @@ pub fn init(bc: *BrowserContext, group_id: js.Inspector.GroupId) !*Target {
 // Frees everything the target holds, its page excepted (see `close`).
 pub fn deinit(self: *Target) void {
     const allocator = self.cdp.allocator;
-    const http_client = &self.cdp.browser.http_client;
-
-    // abort all intercepted requests: some of these might callback into the
-    // page/scriptmanager. intercept_state stores ids.
-    for (self.intercept_state.pendingIntercepts()) |transfer_id| {
-        if (http_client.findTransfer(transfer_id)) |transfer| {
-            transfer.abortParked(error.ClientDisconnect);
-        }
-    }
 
     // Notify any CDP client waiting on an in-flight WebMCP invocation
     // before the V8 context (and its promise callbacks) get torn down.
@@ -233,7 +223,6 @@ pub fn deinit(self: *Target) void {
 
     self.node_registry.deinit();
     self.node_search_list.deinit();
-    self.intercept_state.deinit();
     self.frame_arena.deinit();
     self.arena.deinit();
     allocator.destroy(self);
@@ -270,7 +259,6 @@ pub fn close(self: *Target) !void {
             if (session.target != self) {
                 continue;
             }
-            self.fetchDisableForSession(session.id);
             try cdp.sendEvent("Inspector.detached", .{
                 .reason = "Render process gone.",
             }, .{ .session_id = session.id });
@@ -551,33 +539,36 @@ fn ensureCapturedSpace(self: *Target, size: usize) void {
     }
 }
 
-pub fn fetchEnable(self: *Target, patterns: ?[]const fetch.RequestPattern, authRequests: bool, session_id: []const u8) !void {
-    self.fetchDisable(); //in case of multiple calls
-    errdefer self.fetchDisable();
-    try self.intercept_state.setPatterns(patterns);
-    self.fetch_session_id = session_id;
+// Each session's Fetch.enable stays active beside the others'. Enabling it
+// again replaces the session's patterns in place: like Chrome, the session
+// keeps its place among the target's sessions and the requests paused at it.
+pub fn fetchEnable(self: *Target, attached: *BrowserContext.AttachedSession, patterns: ?[]const fetch.RequestPattern, handle_auth: bool) !void {
+    errdefer self.fetchDisable(attached);
+    if (attached.fetch == null) {
+        attached.fetch = fetch.FetchState.init(self.cdp.allocator);
+    }
+    const state = &attached.fetch.?;
+    try state.setPatterns(patterns);
+    state.handle_auth = handle_auth;
     const notification = self.bc.notification;
     try notification.register(.http_request_intercept, self, onHttpRequestIntercept);
     try notification.register(.http_response_intercept, self, onHttpResponseIntercept);
-    if (authRequests) {
-        try notification.register(.http_request_auth_required, self, onHttpRequestAuthRequired);
-    }
+    try notification.register(.http_request_auth_required, self, onHttpRequestAuthRequired);
 }
 
-pub fn fetchDisableForSession(self: *Target, session_id: []const u8) void {
-    const active_session_id = self.fetch_session_id orelse return;
-    if (std.mem.eql(u8, active_session_id, session_id)) {
-        self.fetchDisable();
+// The requests paused at the session move on (see fetch.release). The target
+// stops listening once none of its sessions has Fetch on.
+pub fn fetchDisable(self: *Target, attached: *BrowserContext.AttachedSession) void {
+    fetch.release(self, attached);
+    for (self.bc.attached_sessions.values()) |other| {
+        if (other.target == self and other.fetch != null) {
+            return;
+        }
     }
-}
-
-fn fetchDisable(self: *Target) void {
     const notification = self.bc.notification;
     notification.unregister(.http_request_intercept, self);
     notification.unregister(.http_response_intercept, self);
     notification.unregister(.http_request_auth_required, self);
-    self.intercept_state.clearPatterns();
-    self.fetch_session_id = null;
 }
 
 // The target listens for the idle and settled notifications while any of its

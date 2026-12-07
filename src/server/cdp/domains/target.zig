@@ -459,7 +459,6 @@ fn detachFromTarget(cmd: *CDP.Command) !void {
         const session_id = session.id;
         const parent_id = session.parent_id;
 
-        session.target.fetchDisableForSession(session_id);
         try cmd.sendEvent("Target.detachedFromTarget", .{
             .sessionId = session_id,
         }, .{ .session_id = parent_id });
@@ -526,7 +525,6 @@ fn setAutoAttach(cmd: *CDP.Command) !void {
         if (cmd.browser_context) |bc| {
             for (bc.targets.items) |target| {
                 const session_id = target.session_id orelse continue;
-                target.fetchDisableForSession(session_id);
                 try cmd.sendEvent("Target.detachedFromTarget", .{
                     .sessionId = session_id,
                 }, .{});

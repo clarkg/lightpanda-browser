@@ -38,6 +38,7 @@ const Incrementing = @import("id.zig").Incrementing;
 const NodeRegistry = @import("../../NodeRegistry.zig");
 pub const Target = @import("Target.zig");
 
+const fetch_domain = @import("domains/fetch.zig");
 const network_domain = @import("domains/network.zig");
 
 const js = lp.js;
@@ -432,6 +433,8 @@ pub const BrowserContext = struct {
         // Node ids a DOM.setChildNodes event was already sent for, to this
         // session. The target's sessions share its node ids.
         set_child_nodes_sent: std.AutoHashMapUnmanaged(NodeRegistry.Id, void) = .empty,
+        // null while Fetch is off on this session.
+        fetch: ?fetch_domain.FetchState = null,
 
         pub const Domain = enum { console, dom, lifecycle, log, network, page, runtime, webmcp };
 
@@ -808,29 +811,35 @@ pub const BrowserContext = struct {
     /// Stops the session's inspector session and forgets it.
     /// Returns false when no such session is attached.
     pub fn detachSession(self: *BrowserContext, session_id: []const u8) bool {
-        const kv = self.attached_sessions.fetchOrderedRemove(session_id) orelse return false;
-        const target = kv.value.target;
+        const attached = self.attached_sessions.get(session_id) orelse return false;
+        const target = attached.target;
+        if (attached.fetch != null) {
+            // While the session still has its place among the target's
+            // sessions: the requests paused at it move on to the next one.
+            target.fetchDisable(attached);
+        }
+        _ = self.attached_sessions.orderedRemove(session_id);
         if (target.session_id) |primary| {
             if (std.mem.eql(u8, primary, session_id)) {
                 target.session_id = null;
             }
         }
-        if (kv.value.domains.contains(.network)) {
-            target.networkDisable(kv.value);
+        if (attached.domains.contains(.network)) {
+            target.networkDisable(attached);
         }
-        if (kv.value.domains.contains(.runtime)) {
-            target.runtimeDisable(kv.value);
+        if (attached.domains.contains(.runtime)) {
+            target.runtimeDisable(attached);
         }
-        if (kv.value.domains.contains(.console)) {
-            target.consoleDisable(kv.value);
+        if (attached.domains.contains(.console)) {
+            target.consoleDisable(attached);
         }
-        if (kv.value.domains.contains(.webmcp)) {
-            target.webmcpDisable(kv.value);
+        if (attached.domains.contains(.webmcp)) {
+            target.webmcpDisable(attached);
         }
-        if (kv.value.domains.contains(.lifecycle)) {
-            target.lifecycleEventsDisable(kv.value);
+        if (attached.domains.contains(.lifecycle)) {
+            target.lifecycleEventsDisable(attached);
         }
-        self.destroySession(kv.value);
+        self.destroySession(attached);
         return true;
     }
 
@@ -869,6 +878,9 @@ pub const BrowserContext = struct {
                 self.session.download_events_enabled = false;
                 self.downloadEventsDisable();
             }
+        }
+        if (attached.fetch) |*state| {
+            fetch_domain.cancel(state, &self.cdp.browser.http_client);
         }
         self.notification.unregisterAll(attached);
         attached.inspector_session.deinit();
