@@ -535,6 +535,90 @@ test "cdp.WebMCP: cancelInvocation" {
     try std.testing.expectEqualStrings("AbortError", try aborted.toStringSlice());
 }
 
+// As in Chrome, WebMCP.enable replays the page's tools to the caller only,
+// and every other WebMCP event goes to each session that enabled WebMCP,
+// whichever session invoked the tool.
+test "cdp.WebMCP: events go to each session that enabled WebMCP" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-M", .session_id = "SID-PRIMARY", .target_id = "TID-000000000M".*, .url = "cdp/webmcp_fixture.html" });
+    const target = try testing.firstTarget(bc);
+    _ = try bc.attachSession(target, "SID-AUX", null);
+    const frame_id = id.toFrameId(target.mainFrame().?._frame_id);
+
+    // The second session enables WebMCP: only it gets the replay of `greet`.
+    try ctx.processMessage(.{ .id = 1, .method = "WebMCP.enable", .sessionId = "SID-AUX" });
+    try testing.expectEqual(1, try ctx.countSentEvents("WebMCP.toolsAdded", "SID-AUX"));
+    try testing.expectEqual(0, try ctx.countSentEvents("WebMCP.toolsAdded", "SID-PRIMARY"));
+
+    // The first enables it too: only it gets the replay.
+    try ctx.processMessage(.{ .id = 2, .method = "WebMCP.enable", .sessionId = "SID-PRIMARY" });
+    try testing.expectEqual(1, try ctx.countSentEvents("WebMCP.toolsAdded", "SID-AUX"));
+    try testing.expectEqual(1, try ctx.countSentEvents("WebMCP.toolsAdded", "SID-PRIMARY"));
+
+    // A new tool, its invocation and its response reach both.
+    var ls: js.Local.Scope = undefined;
+    target.mainFrame().?.js.localScope(&ls);
+    defer ls.deinit();
+    _ = try ls.local.exec(
+        \\globalThis.registration = new AbortController();
+        \\navigator.modelContext.registerTool({name: 'echo', description: 'echo input', execute: input => input}, {signal: registration.signal});
+    , "register-echo");
+    try ctx.processMessage(.{ .id = 3, .method = "WebMCP.invokeTool", .sessionId = "SID-AUX", .params = .{ .frameId = &frame_id, .toolName = "echo", .input = "hi" } });
+    for ([_][]const u8{ "SID-AUX", "SID-PRIMARY" }) |session_id| {
+        try testing.expectEqual(2, try ctx.countSentEvents("WebMCP.toolsAdded", session_id));
+        try testing.expectEqual(1, try ctx.countSentEvents("WebMCP.toolInvoked", session_id));
+        try testing.expectEqual(1, try ctx.countSentEvents("WebMCP.toolResponded", session_id));
+    }
+
+    // The first disables it. The second keeps getting them.
+    try ctx.processMessage(.{ .id = 4, .method = "WebMCP.disable", .sessionId = "SID-PRIMARY" });
+    _ = try ls.local.exec("registration.abort()", "unregister-echo");
+    try testing.expectEqual(1, try ctx.countSentEvents("WebMCP.toolsRemoved", "SID-AUX"));
+    try testing.expectEqual(0, try ctx.countSentEvents("WebMCP.toolsRemoved", "SID-PRIMARY"));
+}
+
+// Chrome refuses invokeTool and cancelInvocation on a session that did not
+// enable WebMCP: it would get none of the invocation's events.
+test "cdp.WebMCP: invoking needs WebMCP on the calling session" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-M", .session_id = "SID-PRIMARY", .target_id = "TID-000000000M".*, .url = "cdp/webmcp_fixture.html" });
+    const target = try testing.firstTarget(bc);
+    _ = try bc.attachSession(target, "SID-AUX", null);
+    const frame_id = id.toFrameId(target.mainFrame().?._frame_id);
+
+    try ctx.processMessage(.{ .id = 1, .method = "WebMCP.enable", .sessionId = "SID-AUX" });
+    try ctx.processMessage(.{ .id = 2, .method = "WebMCP.invokeTool", .sessionId = "SID-PRIMARY", .params = .{ .frameId = &frame_id, .toolName = "greet", .input = .{ .who = "world" } } });
+    try testing.expectEqual(-32000, try sentErrorCode(&ctx, 2));
+    try ctx.processMessage(.{ .id = 3, .method = "WebMCP.cancelInvocation", .sessionId = "SID-PRIMARY", .params = .{ .invocationId = "INV-0000000001" } });
+    try testing.expectEqual(-32000, try sentErrorCode(&ctx, 3));
+    try ctx.expectSentError(-32000, "WebMCP domain is not enabled", .{ .id = 3 });
+
+    // Once the only WebMCP session detaches, nobody gets the page's events.
+    try ctx.processMessage(.{ .id = 4, .method = "Target.detachFromTarget", .params = .{ .sessionId = "SID-AUX" } });
+    try ctx.expectSentResult(null, .{ .id = 4 });
+    var ls: js.Local.Scope = undefined;
+    target.mainFrame().?.js.localScope(&ls);
+    defer ls.deinit();
+    _ = try ls.local.exec("navigator.modelContext.registerTool({name: 'echo', description: 'echo input', execute: input => input})", "register-echo");
+    try testing.expectEqual(0, try ctx.countSentEvents("WebMCP.toolsAdded", "SID-PRIMARY"));
+}
+
+// The error code of the reply to command `msg_id`, or null for a result.
+fn sentErrorCode(ctx: *testing.TestContext, msg_id: i64) !?i64 {
+    var i: usize = 0;
+    while (try ctx.getSentMessage(i)) |msg| : (i += 1) {
+        const reply_id = msg.object.get("id") orelse continue;
+        if (reply_id.integer != msg_id) continue;
+        const err = msg.object.get("error") orelse return null;
+        return err.object.get("code").?.integer;
+    }
+    return error.NoReply;
+}
+
 // Serializes a slice of `*const ModelContext.Tool` as the
 // `WebMCP.toolsAdded.params.tools` array.
 const ToolWriter = struct {
