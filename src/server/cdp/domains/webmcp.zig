@@ -59,10 +59,12 @@ pub fn processMessage(cmd: *CDP.Command) !void {
 
 fn enable(cmd: *CDP.Command) !void {
     const target = try cmd.target();
-    try target.webmcpEnable();
+    const attached = cmd.attachedSession() orelse return cmd.sendResult(null, .{});
+    try target.webmcpEnable(attached);
 
-    // Replay any tools registered before enable. We walk the current
-    // frame only; subframes will be added when they register.
+    // Replay any tools registered before enable, to the caller only. We
+    // walk the current frame only; subframes will be added when they
+    // register.
     if (target.mainFrame()) |frame| {
         const tools = if (frame.window._model_context) |mc| mc.tools() else &.{};
         if (tools.len > 0) {
@@ -70,7 +72,7 @@ fn enable(cmd: *CDP.Command) !void {
                 .frame_id = id.toFrameId(frame._frame_id),
                 .tools = tools,
             };
-            try target.cdp.sendEvent("WebMCP.toolsAdded", .{ .tools = writer }, .{ .session_id = target.session_id });
+            try cmd.sendEvent("WebMCP.toolsAdded", .{ .tools = writer }, .{ .session_id = attached.id });
         }
     }
 
@@ -79,8 +81,17 @@ fn enable(cmd: *CDP.Command) !void {
 
 fn disable(cmd: *CDP.Command) !void {
     const target = try cmd.target();
-    target.webmcpDisable();
+    if (cmd.attachedSession()) |attached| {
+        target.webmcpDisable(attached);
+    }
     return cmd.sendResult(null, .{});
+}
+
+// As in Chrome, a session invokes and cancels tools only with WebMCP on: it
+// would get none of the invocation's events otherwise.
+fn callerEnabled(cmd: *const CDP.Command) bool {
+    const attached = cmd.attachedSession() orelse return false;
+    return attached.domains.contains(.webmcp);
 }
 
 const InvokeToolParams = struct {
@@ -94,6 +105,9 @@ fn invokeTool(cmd: *CDP.Command) !void {
 
     const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
     const target = try cmd.target();
+    if (!callerEnabled(cmd)) {
+        return cmd.sendError(-32000, "WebMCP domain is not enabled", .{});
+    }
     const frame_id = try id.parseFrameId(params.frameId);
     const frame = target.findFrame(frame_id) orelse return error.FrameNotFound;
     const mc = frame.window._model_context orelse return error.NotFound;
@@ -119,13 +133,12 @@ fn invokeTool(cmd: *CDP.Command) !void {
 
     // Send toolInvoked event before we run the JS, so the client sees
     // them in order even if the tool resolves synchronously.
-    const session_id = target.session_id;
-    try cmd.sendEvent("WebMCP.toolInvoked", .{
+    try target.emit(.webmcp, "WebMCP.toolInvoked", .{
         .toolName = tool.name,
         .frameId = id.toFrameId(frame_id),
         .invocationId = &inv_id_str,
         .input = input_str,
-    }, .{ .session_id = session_id });
+    });
 
     // Enter the frame's V8 context to invoke the stored callback.
     var ls: js.Local.Scope = undefined;
@@ -170,15 +183,18 @@ fn cancelInvocation(cmd: *CDP.Command) !void {
 
     const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
     const target = try cmd.target();
+    if (!callerEnabled(cmd)) {
+        return cmd.sendError(-32000, "WebMCP domain is not enabled", .{});
+    }
 
     const inv_id = CDP.InvocationIdGen.parse(params.invocationId) catch return error.InvalidParams;
     const entry = bc.webmcp_invocations.fetchRemove(inv_id) orelse return error.NotFound;
     const invocation = entry.value;
 
-    try cmd.cdp.sendEvent("WebMCP.toolResponded", .{
+    try target.emit(.webmcp, "WebMCP.toolResponded", .{
         .invocationId = &id.toInvocationId(inv_id),
         .status = "Canceled",
-    }, .{ .session_id = target.session_id });
+    });
 
     if (target.session.findFrameByLoaderId(invocation.loader_id)) |frame| {
         invocation.signal.abort(null, &frame.js.execution) catch |err| {
@@ -203,10 +219,10 @@ pub fn cancelAllPending(target: *CDP.Target) void {
         if (invocation.root_frame_id != target.frame_id) {
             continue;
         }
-        target.cdp.sendEvent("WebMCP.toolResponded", .{
+        target.emit(.webmcp, "WebMCP.toolResponded", .{
             .invocationId = &id.toInvocationId(invocation.id),
             .status = "Canceled",
-        }, .{ .session_id = target.session_id }) catch |err| {
+        }) catch |err| {
             log.debug(.cdp, "WebMCP cancelAllPending", .{ .err = err });
         };
         bc.webmcp_invocations.removeByPtr(entry.key_ptr);
@@ -240,11 +256,11 @@ fn respondCompleted(
     }
 
     const target = bc.findTargetByRootFrameId(invocation.root_frame_id) orelse return;
-    try bc.cdp.sendEvent("WebMCP.toolResponded", .{
+    try target.emit(.webmcp, "WebMCP.toolResponded", .{
         .invocationId = &id.toInvocationId(invocation.id),
         .status = "Completed",
         .output = value,
-    }, .{ .session_id = target.session_id });
+    });
 }
 
 fn respondError(
@@ -257,11 +273,11 @@ fn respondError(
     }
 
     const target = bc.findTargetByRootFrameId(invocation.root_frame_id) orelse return;
-    try bc.cdp.sendEvent("WebMCP.toolResponded", .{
+    try target.emit(.webmcp, "WebMCP.toolResponded", .{
         .invocationId = &id.toInvocationId(invocation.id),
         .status = "Error",
         .errorText = err_text,
-    }, .{ .session_id = target.session_id });
+    });
 }
 
 pub fn onToolAdded(
@@ -272,9 +288,9 @@ pub fn onToolAdded(
         .frame_id = id.toFrameId(event.exec.frameId()),
         .tools = &.{event.tool},
     };
-    try target.cdp.sendEvent("WebMCP.toolsAdded", .{
+    try target.emit(.webmcp, "WebMCP.toolsAdded", .{
         .tools = writer,
-    }, .{ .session_id = target.session_id });
+    });
 }
 
 pub fn onToolRemoved(
@@ -282,11 +298,11 @@ pub fn onToolRemoved(
     event: *const Notification.ModelContextToolEvent,
 ) !void {
     const frame_id = event.exec.frameId();
-    try target.cdp.sendEvent("WebMCP.toolsRemoved", .{
+    try target.emit(.webmcp, "WebMCP.toolsRemoved", .{
         .tools = &.{
             .{ .name = event.tool.name, .frameId = id.toFrameId(frame_id) },
         },
-    }, .{ .session_id = target.session_id });
+    });
 }
 
 const testing = @import("../testing.zig");

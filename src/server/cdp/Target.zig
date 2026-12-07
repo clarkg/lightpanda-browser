@@ -669,13 +669,20 @@ pub fn runtimeDisable(self: *Target, attached: *AttachedSession) void {
     notification.unregister(.exception_thrown, self);
 }
 
-pub fn webmcpEnable(self: *Target) !void {
+// WebMCP events go to each session that enabled WebMCP. The target listens
+// for tool changes while any of its sessions has it on.
+pub fn webmcpEnable(self: *Target, attached: *AttachedSession) !void {
     const notification = self.bc.notification;
     try notification.register(.model_context_tool_added, self, onModelContextToolAdded);
     try notification.register(.model_context_tool_removed, self, onModelContextToolRemoved);
+    attached.domains.insert(.webmcp);
 }
 
-pub fn webmcpDisable(self: *Target) void {
+pub fn webmcpDisable(self: *Target, attached: *AttachedSession) void {
+    attached.domains.remove(.webmcp);
+    if (self.enabled(.webmcp)) {
+        return;
+    }
     const notification = self.bc.notification;
     notification.unregister(.model_context_tool_added, self);
     notification.unregister(.model_context_tool_removed, self);
