@@ -425,8 +425,11 @@ pub const BrowserContext = struct {
         parent_id: ?[]const u8,
         target: *Target,
         inspector_session: js.Inspector.Session,
-        log_enabled: bool = false,
-        network_enabled: bool = false,
+        // The domains this session enabled. As in Chrome, a domain's events
+        // go to each session that enabled it.
+        domains: std.EnumSet(Domain) = .empty,
+
+        pub const Domain = enum { log, network, runtime };
 
         /// V8 -> this session. Stamp OUR id on responses and events.
         pub fn onInspectorResponse(ctx: *anyopaque, _: u32, msg: []const u8) void {
@@ -808,8 +811,11 @@ pub const BrowserContext = struct {
                 target.session_id = null;
             }
         }
-        if (kv.value.network_enabled) {
+        if (kv.value.domains.contains(.network)) {
             target.networkDisable(kv.value);
+        }
+        if (kv.value.domains.contains(.runtime)) {
+            target.runtimeDisable(kv.value);
         }
         self.destroySession(kv.value);
         return true;
