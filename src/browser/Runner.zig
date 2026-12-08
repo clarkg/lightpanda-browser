@@ -202,6 +202,16 @@ fn _wait(self: *Runner, comptime is_cdp: bool, timeout_ms: u32, conditions: []Wa
             },
         };
 
+        if (comptime is_cdp) {
+            if (self.http_client.driver) |driver| {
+                if (driver.reapDue()) {
+                    // A session or a client ended: the worker frees it
+                    // between waits (CDP.reap), so don't wait out the rest.
+                    return .completed;
+                }
+            }
+        }
+
         const ms_elapsed: u32 = @intCast(timer.untilNow(io, .boot).toMilliseconds());
         if (ms_elapsed >= timeout_ms) {
             return .timeout;

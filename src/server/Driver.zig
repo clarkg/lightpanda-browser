@@ -226,6 +226,15 @@ pub fn step(self: *const Driver) bool {
     return alive;
 }
 
+// Worker thread. Something ended that only the next step frees (CDP.reap):
+// the page wait of this tick ends early for it.
+pub fn reapDue(self: *const Driver) bool {
+    return switch (self.impl) {
+        .cdp => |cdp| cdp.reap_due,
+        .bidi => false,
+    };
+}
+
 // Worker thread. Tell the http_client about us (so it can monitor our inbox)
 pub fn attach(self: *const Driver) void {
     self.browser.http_client.driver = self.*;
