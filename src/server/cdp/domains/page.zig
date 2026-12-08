@@ -336,13 +336,9 @@ fn createIsolatedWorldContext(arena: Allocator, target: *CDP.Target, world: *CDP
 }
 
 // Registers a world context with the inspector, which assigns the id clients
-// use and sends Runtime.executionContextCreated. We may re-register a living
-// context, the client will get a new id, but both ids are still valid. This
-// happens when we fast-path via `canNavigateInPlace`, `frameNavigated` still
-// fires so registerIsolatedWorldContext gets re-called for the same context.
-// Not the end of the world since it's bound to a single about:blank -> navigate
-// and necessary since we call executionContextsCleared which tells the client
-// the old id is invalid
+// use and sends Runtime.executionContextCreated. A living context is
+// registered again when we fast-path via `canNavigateInPlace`: frameNavigated
+// still fires, and drops the context's old id first (see contextRegistered).
 fn registerIsolatedWorldContext(arena: Allocator, target: *CDP.Target, world: *CDP.IsolatedWorld, js_context: *js.Context, frame: *const Frame, loader_id: ?[]const u8) !void {
     const frame_id = &id.toFrameId(frame._frame_id);
     const aux_data = if (loader_id) |lid|
@@ -459,6 +455,14 @@ fn setDocumentContent(cmd: *CDP.Command) !void {
     try doc.write(.init(&.{params.html}), frame);
     try doc.close(frame);
     return cmd.sendResult(null, .{});
+}
+
+// Whether `frame`'s main context is registered with the inspector.
+fn contextRegistered(target: *const CDP.Target, frame: *Frame) bool {
+    var ls: js.Local.Scope = undefined;
+    frame.js.localScope(&ls);
+    defer ls.deinit();
+    return target.bc.inspector().getContextId(&ls.local) != 0;
 }
 
 // Fast path that allows using the initial about:blank Frame as-is. Only safe
@@ -800,7 +804,16 @@ pub fn frameNavigated(arena: Allocator, target: *CDP.Target, event: *const Notif
     // context, causing Puppeteer's frame.evaluate()/frame.content() to hang
     // forever.
     if (is_root_frame) {
-        try target.emit(.runtime, "Runtime.executionContextsCleared", null);
+        if (contextRegistered(target, root_frame)) {
+            // The first navigation of a pristine about:blank kept its frame
+            // and contexts (canNavigateInPlace), which get new ids below.
+            // V8 drops the old ones and tells the Runtime sessions, as it
+            // does when a navigation replaces the page (frameRemove). Else a
+            // session that enables Runtime later hears of each context twice.
+            target.bc.inspector().resetContextGroup(target.group_id);
+        } else {
+            try target.emit(.runtime, "Runtime.executionContextsCleared", null);
+        }
     }
 
     // Look up the actual navigated frame. For main frame navigations this is
