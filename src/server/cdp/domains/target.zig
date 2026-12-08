@@ -1956,6 +1956,123 @@ test "cdp.target: a browser session's auto-attach doesn't announce the STARTUP p
     try ctx.expectSentResult(null, .{ .id = 3, .index = 4 });
 }
 
+// The Target.targetCreated (+), targetDestroyed (-) and targetInfoChanged (~)
+// events sent from message `from` on, as "<envelope><sign><targetId>", where
+// the envelope is the session the event was sent on, or "root".
+fn discoveryLog(ctx: *testing.TestContext, from: usize) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(testing.arena_allocator);
+    var i = from;
+    while (try ctx.getSentMessage(i)) |msg| : (i += 1) {
+        const method = (msg.object.get("method") orelse continue).string;
+        const sign: u8 = if (std.mem.eql(u8, method, "Target.targetCreated"))
+            '+'
+        else if (std.mem.eql(u8, method, "Target.targetDestroyed"))
+            '-'
+        else if (std.mem.eql(u8, method, "Target.targetInfoChanged"))
+            '~'
+        else
+            continue;
+        const params = msg.object.get("params").?.object;
+        const target_id = if (params.get("targetInfo")) |info| info.object.get("targetId").?.string else params.get("targetId").?.string;
+        if (out.written().len > 0) try out.writer.writeByte(' ');
+        const envelope = if (msg.object.get("sessionId")) |sid| sid.string else "root";
+        try out.writer.print("{s}{c}{s}", .{ envelope, sign, target_id });
+    }
+    return out.written();
+}
+
+// Chrome C9. Discovery belongs to each scope. Turning it on reports the
+// existing pages to that scope, and only scopes with it on hear of pages
+// created and closed after.
+test "cdp.target: discovery is per scope and replays the existing pages" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try ctx.loadBrowserContext(.{});
+
+    var mark = try sentCount(&ctx);
+    try ctx.processMessage(.{ .id = 1, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
+    try std.testing.expectEqualStrings("", try discoveryLog(&ctx, mark));
+    const t0 = &bc.targets.items[0].target_id.?;
+
+    try ctx.processMessage(.{ .id = 2, .method = "Target.attachToBrowserTarget" });
+    mark = try sentCount(&ctx);
+    try ctx.processMessage(.{ .id = 3, .method = "Target.setDiscoverTargets", .sessionId = "BSID-1", .params = .{ .discover = true } });
+    try std.testing.expectEqualStrings(try testing.arena_allocator.print("BSID-1+{s}", .{t0}), try discoveryLog(&ctx, mark));
+    try ctx.expectSentResult(null, .{ .id = 3, .index = mark + 1, .session_id = "BSID-1" });
+
+    mark = try sentCount(&ctx);
+    try ctx.processMessage(.{ .id = 4, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
+    const t1 = &bc.targets.items[1].target_id.?;
+    try std.testing.expectEqualStrings(try testing.arena_allocator.print("BSID-1+{s}", .{t1}), try discoveryLog(&ctx, mark));
+
+    mark = try sentCount(&ctx);
+    try ctx.processMessage(.{ .id = 5, .method = "Target.setDiscoverTargets", .params = .{ .discover = true } });
+    try std.testing.expectEqualStrings(try testing.arena_allocator.print("root+{s} root+{s}", .{ t0, t1 }), try discoveryLog(&ctx, mark));
+
+    const closed = t1.*;
+    mark = try sentCount(&ctx);
+    try ctx.processMessage(.{ .id = 6, .method = "Target.closeTarget", .params = .{ .targetId = &closed } });
+    try std.testing.expectEqualStrings(try testing.arena_allocator.print("root-{s} BSID-1-{s}", .{ &closed, &closed }), try discoveryLog(&ctx, mark));
+
+    mark = try sentCount(&ctx);
+    try ctx.processMessage(.{ .id = 7, .method = "Target.setDiscoverTargets", .sessionId = "BSID-1", .params = .{ .discover = false } });
+    try ctx.processMessage(.{ .id = 8, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
+    const t2 = bc.targets.items[1].target_id.?;
+    try ctx.processMessage(.{ .id = 9, .method = "Target.closeTarget", .params = .{ .targetId = &t2 } });
+    try std.testing.expectEqualStrings(try testing.arena_allocator.print("root+{s} root-{s}", .{ &t2, &t2 }), try discoveryLog(&ctx, mark));
+}
+
+// Chrome sent neither event to a client that created, attached to and
+// closed its tab with discovery off. The close still detaches each session.
+test "cdp.target: with discovery off, a tab's create and close send no target events" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try ctx.loadBrowserContext(.{});
+    const mark = try sentCount(&ctx);
+    try ctx.processMessage(.{ .id = 1, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
+    const target_id = bc.targets.items[0].target_id.?;
+    try ctx.processMessage(.{ .id = 2, .method = "Target.attachToTarget", .params = .{ .targetId = &target_id } });
+    try ctx.processMessage(.{ .id = 3, .method = "Target.attachToTarget", .params = .{ .targetId = &target_id } });
+    try ctx.processMessage(.{ .id = 4, .method = "Target.closeTarget", .params = .{ .targetId = &target_id } });
+    try ctx.expectSentResult(.{ .success = true }, .{ .id = 4 });
+    try std.testing.expectEqualStrings("", try discoveryLog(&ctx, mark));
+    try std.testing.expectEqualStrings("root+SID-1 root+SID-2 root-SID-1 root-SID-2", try attachLog(&ctx, mark));
+    try ctx.expectSentEvent("Inspector.detached", .{ .reason = "Render process gone." }, .{ .session_id = "SID-1" });
+    try ctx.expectSentEvent("Inspector.detached", .{ .reason = "Render process gone." }, .{ .session_id = "SID-2" });
+}
+
+// In Chrome a page session's Target.setDiscoverTargets is a scope of its own.
+test "cdp.target: a page session's discovery is its own" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try ctx.loadBrowserContext(.{});
+    try ctx.processMessage(.{ .id = 1, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
+    const t0 = &bc.targets.items[0].target_id.?;
+    try ctx.processMessage(.{ .id = 2, .method = "Target.attachToTarget", .params = .{ .targetId = t0 } });
+
+    var mark = try sentCount(&ctx);
+    try ctx.processMessage(.{ .id = 3, .method = "Target.setDiscoverTargets", .sessionId = "SID-1", .params = .{ .discover = true } });
+    try std.testing.expectEqualStrings(try testing.arena_allocator.print("SID-1+{s}", .{t0}), try discoveryLog(&ctx, mark));
+
+    mark = try sentCount(&ctx);
+    try ctx.processMessage(.{ .id = 4, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
+    const t1 = &bc.targets.items[1].target_id.?;
+    try std.testing.expectEqualStrings(try testing.arena_allocator.print("SID-1+{s}", .{t1}), try discoveryLog(&ctx, mark));
+}
+
+test "cdp.target: targetInfoChanged goes to each scope with discovery on" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    try ctx.processMessage(.{ .id = 1, .method = "Target.attachToBrowserTarget" });
+    try ctx.processMessage(.{ .id = 2, .method = "Target.setDiscoverTargets", .sessionId = "BSID-1", .params = .{ .discover = true } });
+    const mark = try sentCount(&ctx);
+    const bc = try ctx.loadBrowserContext(.{ .url = "cdp/accname.html", .target_id = "FID-000000000I".* });
+    const target = try testing.firstTarget(bc);
+    try ctx.expectSentEvent("Target.targetInfoChanged", .{ .targetInfo = .{ .targetId = &target.target_id.?, .title = "AccName Fixture" } }, .{ .session_id = "BSID-1" });
+    const events = try discoveryLog(&ctx, mark);
+    try testing.expect(std.mem.indexOf(u8, events, "root") == null);
+}
+
 test "cdp.target: several targets in one browser context" {
     var ctx = try testing.context();
     defer ctx.deinit();
