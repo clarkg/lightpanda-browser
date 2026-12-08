@@ -216,6 +216,8 @@ pub fn init(self: *CDP, app: *App, socket: ?posix.socket_t, inbox: *Inbox) !void
         .streams = .{ .allocator = allocator },
     };
 
+    // Before addClient: it can fail after it grew the map.
+    errdefer self.deinitClients();
     if (socket) |s| {
         // takes ownership of the socket
         const link = try Link.create(app, s, .cdp, inbox);
@@ -224,7 +226,6 @@ pub fn init(self: *CDP, app: *App, socket: ?posix.socket_t, inbox: *Inbox) !void
             return err;
         };
     }
-    errdefer self.deinitClients();
 
     try self.browser.init(app, .{ .env = .{ .with_inspector = true } });
 }
