@@ -5865,6 +5865,151 @@ test "server: a teardown under another client's command that waits is answered a
     }
 }
 
+// A private browser's client whose command waits (LP.waitUntil, 6 s) closes
+// its page and leaves, or the server shuts down. Each ends the wait at once,
+// and the browser with it.
+test "server: a private browser's client that closes its page under its own wait, then leaves, is let go at once" {
+    const End = enum { leave, shutdown };
+    for ([_]End{ .leave, .shutdown }) |end| {
+        errdefer std.debug.print("end: {s}\n", .{@tagName(end)});
+        var lt = try LoopTest.init();
+        defer lt.deinit();
+        var a = try LoopClient.open(&lt, "/");
+        defer a.deinit();
+        var page = try a.newPage("about:blank");
+        var id_buf: [64]u8 = undefined;
+        _ = try a.busyPage(page.session(), &a, page.session(), &id_buf);
+
+        _ = try a.sendCommand("LP.waitUntil", "{\"until\":\"networkidle\",\"timeout\":6000}", page.session());
+        lt.runFor(100);
+        _ = try a.sendCommand("Page.close", "{}", page.session());
+        const start = lp.datetime.milliTimestamp(.boot);
+        switch (end) {
+            .leave => try a.sendFrame(8, ""),
+            .shutdown => lt.server.shutdown(),
+        }
+        try lt.runUntilNoWorkers();
+        try testing.expect(lp.datetime.milliTimestamp(.boot) - start < 3000);
+    }
+}
+
+// C pauses, at its session, the request A's wait waits on, then closes a tab
+// of its own and leaves. Its leave hands the paused request on, so A's page
+// goes idle and the wait ends at once.
+test "server: a client's leave after its own teardown releases another client's wait at once" {
+    var lt = try LoopTest.init();
+    defer lt.deinit();
+    var browser = try lt.postBrowser("");
+    var a = try LoopClient.rejoin(&lt, browser.path());
+    defer a.deinit();
+    var c = try LoopClient.open(&lt, browser.path());
+    defer c.deinit();
+
+    var page = try a.newPage("about:blank");
+    var page_c = page;
+    try c.attach(&page_c);
+    const own = try c.newPage("about:blank");
+    var id_buf: [64]u8 = undefined;
+    _ = try a.busyPage(page.session(), &c, page_c.session(), &id_buf);
+
+    const waiting = try a.sendCommand("LP.waitUntil", "{\"until\":\"networkidle\",\"timeout\":6000}", page.session());
+    lt.runFor(100);
+    var params_buf: [64]u8 = undefined;
+    _ = try c.sendCommand("Target.closeTarget", try std.mem.print(&params_buf, "{{\"targetId\":\"{s}\"}}", .{own.target()}), null);
+    try c.sendFrame(8, "");
+
+    const waited = try a.replyWithin(waiting, 3000);
+    try testing.expect(waited != null);
+    defer waited.?.deinit();
+    try testing.expect(waited.?.value.object.get("result") != null);
+}
+
+// A waits on a request it paused itself, closes another tab of its own, then
+// continues the request. The continue reaches the waiting page, so the wait
+// ends at once.
+test "server: a teardown doesn't hold back the Fetch.continueRequest a wait needs" {
+    var lt = try LoopTest.init();
+    defer lt.deinit();
+    var browser = try lt.postBrowser("");
+    var a = try LoopClient.rejoin(&lt, browser.path());
+    defer a.deinit();
+
+    var page = try a.newPage("about:blank");
+    const other = try a.newPage("about:blank");
+    var id_buf: [64]u8 = undefined;
+    const request_id = try a.busyPage(page.session(), &a, page.session(), &id_buf);
+
+    const waiting = try a.sendCommand("LP.waitUntil", "{\"until\":\"networkidle\",\"timeout\":6000}", page.session());
+    lt.runFor(100);
+    var params_buf: [128]u8 = undefined;
+    _ = try a.sendCommand("Target.closeTarget", try std.mem.print(&params_buf, "{{\"targetId\":\"{s}\"}}", .{other.target()}), null);
+    _ = try a.sendCommand("Fetch.continueRequest", try std.mem.print(&params_buf, "{{\"requestId\":\"{s}\"}}", .{request_id}), page.session());
+
+    const waited = try a.replyWithin(waiting, 3000);
+    try testing.expect(waited != null);
+    defer waited.?.deinit();
+    try testing.expect(waited.?.value.object.get("result") != null);
+}
+
+// Under A's command that waits, B's commands run in the order B sent them, a
+// teardown among them: a listing after a close no longer has the closed tab,
+// and one after a create has the new one. Replies come in that order too.
+test "server: a client's commands around a teardown run in its order under another client's wait" {
+    var lt = try LoopTest.init();
+    defer lt.deinit();
+    var browser = try lt.postBrowser("");
+    var a = try LoopClient.rejoin(&lt, browser.path());
+    defer a.deinit();
+    var b = try LoopClient.open(&lt, browser.path());
+    defer b.deinit();
+
+    var page = try a.newPage("about:blank");
+    const own = try b.newPage("about:blank");
+    var id_buf: [64]u8 = undefined;
+    const request_id = try a.busyPage(page.session(), &a, page.session(), &id_buf);
+    const waiting = try a.sendCommand("LP.waitUntil", "{\"until\":\"networkidle\",\"timeout\":6000}", page.session());
+    lt.runFor(100);
+
+    var params_buf: [128]u8 = undefined;
+    const closing = try b.sendCommand("Target.closeTarget", try std.mem.print(&params_buf, "{{\"targetId\":\"{s}\"}}", .{own.target()}), null);
+    const listing = try b.sendCommand("Target.getTargets", "{}", null);
+    const creating = try b.sendCommand("Target.createTarget", "{\"url\":\"about:blank\"}", null);
+    const relisting = try b.sendCommand("Target.getTargets", "{}", null);
+
+    // Each read skips what comes before it, so a reply out of order is missed.
+    const closed = try b.replyWithin(closing, 1000);
+    try testing.expect(closed != null);
+    defer closed.?.deinit();
+    try testing.expect(closed.?.value.object.get("result") != null);
+    const listed = try b.replyWithin(listing, 1000);
+    try testing.expect(listed != null);
+    defer listed.?.deinit();
+    try testing.expectEqual(false, listsTarget(listed.?.value, own.target()));
+    const created = try b.replyWithin(creating, 1000);
+    try testing.expect(created != null);
+    defer created.?.deinit();
+    const created_id = created.?.value.object.get("result").?.object.get("targetId").?.string;
+    const relisted = try b.replyWithin(relisting, 1000);
+    try testing.expect(relisted != null);
+    defer relisted.?.deinit();
+    try testing.expectEqual(true, listsTarget(relisted.?.value, created_id));
+
+    _ = try a.sendCommand("Fetch.continueRequest", try std.mem.print(&params_buf, "{{\"requestId\":\"{s}\"}}", .{request_id}), page.session());
+    const waited = try a.replyWithin(waiting, 3000);
+    try testing.expect(waited != null);
+    waited.?.deinit();
+}
+
+// Whether Target.getTargets' `reply` lists `target_id`.
+fn listsTarget(reply: std.json.Value, target_id: []const u8) bool {
+    for (reply.object.get("result").?.object.get("targetInfos").?.array.items) |info| {
+        if (std.mem.eql(u8, info.object.get("targetId").?.string, target_id)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // A client that the browser let go, because a send to it failed, has its
 // commands still queued dropped with it: a tab it asked for would be made
 // with a reply that can't reach it, and nobody would close it.
