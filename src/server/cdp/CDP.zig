@@ -542,8 +542,9 @@ pub const BrowserContext = struct {
         // its own from 1.
         scripts_on_new_document: std.ArrayList(ScriptOnNewDocument) = .empty,
         next_script_id: u32 = 1,
-        // Detached: no lookup finds it and nothing is sent on it. It waits
-        // in BrowserContext.detached for CDP.reap to free it.
+        // Detached: nothing is sent on it and no request pauses at it. It
+        // leaves attached_sessions, so no lookup finds it, and waits in
+        // BrowserContext.detached for CDP.reap to free it.
         state: enum { live, detached } = .live,
         reap_node: std.SinglyLinkedList.Node = .{},
 
@@ -993,6 +994,13 @@ pub const BrowserContext = struct {
     pub fn endScope(self: *BrowserContext, scope_id: []const u8) void {
         for (self.targets.items) |target| {
             target.releaseDebuggerWaits(.{ .scope = scope_id });
+        }
+        // Each is marked detached before the first hands its paused requests
+        // on, so none moves to another that is ending too.
+        for (self.attached_sessions.values()) |attached| {
+            if (optionalEql(attached.parent_id, scope_id)) {
+                attached.state = .detached;
+            }
         }
         var i: usize = 0;
         while (i < self.attached_sessions.count()) {

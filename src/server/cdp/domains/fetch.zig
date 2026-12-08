@@ -162,7 +162,7 @@ fn nextSession(target: *CDP.Target, stage: Stage, transfer: *const HttpClient.Tr
 }
 
 fn pausesAt(attached: *const AttachedSession, target: *const CDP.Target, stage: Stage, transfer: *const HttpClient.Transfer) bool {
-    if (attached.target != target) {
+    if (attached.target != target or attached.state == .detached) {
         return false;
     }
     const state = if (attached.fetch) |*state| state else return false;
