@@ -2300,3 +2300,64 @@ test "cdp.network: extra headers stop applying when the last Network session det
     try ctx.expectSentResult(null, .{ .id = 3 });
     try testing.expectEqual("NONE", try (try ls.local.exec("{" ++ echo ++ "}", null)).toStringSlice());
 }
+
+// The X, XA and XB headers a request from the page carries, as "x xa xb",
+// with "none" for a missing one.
+fn expectSentHeaders(bc: *CDP.BrowserContext, expected: []const u8) !void {
+    const frame = (try testing.firstTarget(bc)).mainFrame() orelse unreachable;
+    var ls: lp.js.Local.Scope = undefined;
+    frame.js.localScope(&ls);
+    defer ls.deinit();
+    const echo =
+        \\ {
+        \\   const x = new XMLHttpRequest();
+        \\   x.open('GET', 'http://127.0.0.1:9582/echo_headers', false);
+        \\   x.send();
+        \\   const lines = x.responseText.toLowerCase().split('\n');
+        \\   ['x', 'xa', 'xb'].map((n) => (lines.find((l) => l.startsWith(n + ': ')) || (n + ': none')).slice(n.length + 2)).join(' ');
+        \\ }
+    ;
+    try testing.expectEqual(expected, try (try ls.local.exec(echo, null)).toStringSlice());
+}
+
+// As in Chrome: the sessions' headers merge in attach order, so the later
+// session's value of a shared name wins, whichever session set it last.
+test "cdp.network: extra headers merge in attach order and stop applying when their session detaches" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-EM", .session_id = "SID-A", .target_id = "TID-EM-0000000".*, .url = "hi.html" });
+    _ = try bc.attachSession(try testing.firstTarget(bc), "SID-B", null);
+    try ctx.processMessage(.{ .id = 1, .method = "Network.enable", .sessionId = "SID-A" });
+    try ctx.processMessage(.{ .id = 2, .method = "Network.enable", .sessionId = "SID-B" });
+    try ctx.processMessage(.{ .id = 3, .method = "Network.setExtraHTTPHeaders", .sessionId = "SID-B", .params = .{ .headers = .{ .X = "b", .XB = "b" } } });
+    try ctx.processMessage(.{ .id = 4, .method = "Network.setExtraHTTPHeaders", .sessionId = "SID-A", .params = .{ .headers = .{ .X = "a", .XA = "a" } } });
+    try ctx.expectSentResult(null, .{ .id = 4, .session_id = "SID-A" });
+    try expectSentHeaders(bc, "b a b");
+
+    try ctx.processMessage(.{ .id = 5, .method = "Target.detachFromTarget", .params = .{ .sessionId = "SID-B" } });
+    try ctx.expectSentResult(null, .{ .id = 5 });
+    try expectSentHeaders(bc, "a a none");
+}
+
+// As in Chrome: a session's headers apply only while that session has Network
+// on, and Network.disable drops them.
+test "cdp.network: a session's extra headers apply only while it has Network on" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-EN", .session_id = "SID-A", .target_id = "TID-EN-0000000".*, .url = "hi.html" });
+    _ = try bc.attachSession(try testing.firstTarget(bc), "SID-B", null);
+    try ctx.processMessage(.{ .id = 1, .method = "Network.setExtraHTTPHeaders", .sessionId = "SID-A", .params = .{ .headers = .{ .X = "a", .XA = "a" } } });
+    try ctx.processMessage(.{ .id = 2, .method = "Network.enable", .sessionId = "SID-B" });
+    try ctx.expectSentResult(null, .{ .id = 2, .session_id = "SID-B" });
+    try expectSentHeaders(bc, "none none none");
+
+    // Headers set before Network.enable apply once it is on.
+    try ctx.processMessage(.{ .id = 3, .method = "Network.enable", .sessionId = "SID-A" });
+    try expectSentHeaders(bc, "a a none");
+
+    try ctx.processMessage(.{ .id = 4, .method = "Network.disable", .sessionId = "SID-A" });
+    try expectSentHeaders(bc, "none none none");
+    try ctx.processMessage(.{ .id = 5, .method = "Network.enable", .sessionId = "SID-A" });
+    try ctx.expectSentResult(null, .{ .id = 5, .session_id = "SID-A" });
+    try expectSentHeaders(bc, "none none none");
+}
