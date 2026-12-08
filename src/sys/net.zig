@@ -219,21 +219,6 @@ pub fn write(sock: socket_t, bytes: []const u8) !usize {
     return @intCast(rc);
 }
 
-// Bytes written to `sock` that are still queued on our side: on Linux, not
-// yet acknowledged (TCP) or not yet read by the peer (Unix socket); on macOS,
-// still in the send buffer.
-pub fn unsentBytes(sock: socket_t) !usize {
-    var n: c_int = 0;
-    const rc = if (comptime builtin.target.os.tag.isDarwin()) blk: {
-        var len: posix.socklen_t = @sizeOf(c_int);
-        break :blk c.getsockopt(sock, posix.SOL.SOCKET, c.SO.NWRITE, &n, &len);
-    } else c.ioctl(sock, c.T.IOCOUTQ, &n);
-    if (rc != 0) {
-        return errnoError(c.errno(rc));
-    }
-    return @intCast(n);
-}
-
 pub fn fcntl(fd: posix.fd_t, cmd: i32, arg: usize) !usize {
     const rc = c.fcntl(fd, @as(c_int, cmd), arg);
     if (rc < 0) {

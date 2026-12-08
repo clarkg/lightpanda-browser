@@ -45,9 +45,17 @@ const ArenaAllocator = std.heap.ArenaAllocator;
 const Link = @This();
 
 // A send that hits WouldBlock waits at most this long for the peer to take
-// more bytes. A shared link gets it once in all, counted from when its peer
-// last took everything sent.
+// more bytes. For a shared link it's a budget its sends share (see
+// STALL_PAYBACK).
 const SEND_TIMEOUT_MS = 5_000;
+
+// A shared link's stall budget: each wait on the peer spends from it, and each
+// STALL_PAYBACK ms without one pays 1 ms back, up to send_timeout_ms. At 0 the
+// link closes. So a peer holds the worker, and every other client, at most
+// send_timeout_ms at once, and a fifth of the time over a longer stretch. A
+// peer that keeps up is waited on only for a burst larger than the kernel's
+// send buffer, a small share of the time.
+const STALL_PAYBACK = 4;
 
 // The loop reads as fast as it can. The worker _can_ be slow to process its
 // inbox (e.g. stuck in a syncRequest). Still, we want _some_ limit on how much
@@ -65,17 +73,17 @@ send_arena: ArenaAllocator,
 // Nested serialization must not reset an outer message's storage.
 send_depth: u32,
 send_timeout_ms: i32,
-// A shared link's: how long its sends have waited for the peer since the peer
-// last took everything sent. At send_timeout_ms the link closes.
-stalled_ms: u64,
+// A shared link's: how long its sends may still wait for the peer (see
+// STALL_PAYBACK), and up to when the time between waits has paid it back.
+stall_budget_ms: u64,
+stall_paid_to: u64,
 max_inbox_backlog: usize,
 // Nothing more is sent: the peer went away, or a shared link's send failed.
 closed: bool,
 // The worker's: one of several clients of a shared browser (CDP.join). Its
-// sends share one deadline (stalled_ms), so a peer that doesn't keep up holds
-// the worker, and every other client, that long in all. A send that fails
-// closes it rather than failing the caller, whose work is often another
-// client's.
+// sends share a budget (stall_budget_ms), so a peer that doesn't keep up holds
+// the worker, and every other client, only so long. A send that fails closes
+// it rather than failing the caller, whose work is often another client's.
 // The loop then sees the socket shut and pushes its .disconnect, and the
 // client leaves.
 shared: bool,
@@ -125,7 +133,8 @@ pub fn init(
         .send_arena = ArenaAllocator.init(allocator),
         .send_depth = 0,
         .send_timeout_ms = SEND_TIMEOUT_MS,
-        .stalled_ms = 0,
+        .stall_budget_ms = SEND_TIMEOUT_MS,
+        .stall_paid_to = 0,
         .max_inbox_backlog = @as(usize, config.cdpMaxMessageSize()) * INBOX_BACKLOG_MESSAGES,
         .closed = false,
         .shared = false,
@@ -192,11 +201,6 @@ pub fn send(self: *Link, data: []const u8) !void {
 fn write(self: *Link, data: []const u8) !void {
     var pos: usize = 0;
     const socket = self.socket;
-    if (self.shared and self.stalled_ms > 0 and (sys_net.unsentBytes(socket) catch 1) == 0) {
-        // the peer caught up
-        self.stalled_ms = 0;
-    }
-
     while (pos < data.len) {
         const written = sys_net.write(socket, data[pos..]) catch |err| switch (err) {
             // The socket is nonblocking so loop reads never stall. Writes are
@@ -211,15 +215,17 @@ fn write(self: *Link, data: []const u8) !void {
                 // then we'd need to allocate the message and hook that back into
                 // the main thread, so...we'll just pull until the we can write
                 // or we hit our send timeout
-                const timeout_ms: u64 = @intCast(self.send_timeout_ms);
-                const wait_ms: i32 = if (self.shared) @intCast(timeout_ms -| self.stalled_ms) else self.send_timeout_ms;
+                const wait_ms: i32 = if (self.shared) @intCast(self.stallBudget()) else self.send_timeout_ms;
                 var fds = [_]posix.pollfd{.{ .fd = socket, .events = posix.POLL.OUT, .revents = 0 }};
                 if (self.heartbeat) |heartbeat| heartbeat.enterWait();
                 defer if (self.heartbeat) |heartbeat| heartbeat.exitWait();
                 const start = lp.datetime.milliTimestamp(.boot);
                 const ready = wait_ms > 0 and (try posix.poll(&fds, wait_ms)) != 0;
                 if (self.shared) {
-                    self.stalled_ms += lp.datetime.milliTimestamp(.boot) - start;
+                    const waited = lp.datetime.milliTimestamp(.boot) - start;
+                    self.stall_budget_ms -|= waited;
+                    // the wait pays nothing back
+                    self.stall_paid_to += waited;
                 }
                 if (!ready) {
                     return error.Timeout;
@@ -244,6 +250,16 @@ fn write(self: *Link, data: []const u8) !void {
         }
         pos += written;
     }
+}
+
+// A shared link's stall budget, once the time since its last wait has paid
+// back what it can. Only the time it paid for moves stall_paid_to, so short
+// gaps add up.
+fn stallBudget(self: *Link) u64 {
+    const payback = (lp.datetime.milliTimestamp(.boot) - self.stall_paid_to) / STALL_PAYBACK;
+    self.stall_paid_to += payback * STALL_PAYBACK;
+    self.stall_budget_ms = @min(@as(u64, @intCast(self.send_timeout_ms)), self.stall_budget_ms + payback);
+    return self.stall_budget_ms;
 }
 
 pub fn sendPong(self: *Link, data: []const u8) !void {
@@ -716,9 +732,9 @@ test "link: a shared link's send waits one deadline across partial writes, and f
 
 // A peer that reads, but never catches up: each message gets through within
 // the deadline, but the time the sends wait adds up. Once it reaches the
-// deadline, counted from when the peer last took everything sent, the link
-// closes: the peer costs the other clients one deadline in all, however many
-// messages it is sent.
+// deadline, less what the time between sends paid back, the link closes: the
+// peer costs the other clients one deadline in all, however many messages it
+// is sent.
 test "link: a shared link's sends to a peer that never catches up stop after one deadline in all" {
     var slow: SlowPeer = undefined;
     try slow.init(200, SlowPeer.readSlowly);
