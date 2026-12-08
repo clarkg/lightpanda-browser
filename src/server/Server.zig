@@ -3801,15 +3801,26 @@ const TestClient = struct {
 const LoopTest = struct {
     server: *Server,
     address: sys_net.IpAddress,
+    // The listener's path, for a server on a Unix socket.
+    unix_path: ?[:0]const u8 = null,
 
     fn init() !LoopTest {
-        const server = try Server.init(testing.test_app, .{ .ip = .{ .ip4 = .loopback(0) } });
+        const server = try initServer(.{ .ip = .{ .ip4 = .loopback(0) } });
+        return .{ .server = server, .address = try sys_net.boundAddress(server.listener) };
+    }
+
+    // A server on the Unix socket at `path`.
+    fn initUnix(path: [:0]const u8) !LoopTest {
+        return .{ .server = try initServer(.{ .unix = path }), .address = undefined, .unix_path = path };
+    }
+
+    fn initServer(address: Address) !*Server {
+        const server = try Server.init(testing.test_app, address);
         errdefer server.deinit();
         server.protocols = .{ .cdp = true, .webdriver = true };
         // run() does this; runOnce() on its own would never see an accept
         try server.io_engine.monitorListener(server.listener);
-
-        return .{ .server = server, .address = try sys_net.boundAddress(server.listener) };
+        return server;
     }
 
     fn deinit(self: *LoopTest) void {
@@ -3942,8 +3953,11 @@ const LoopTest = struct {
         try testing.expectEqual(36, parsed.value.browserId.len);
         var browser: PostedBrowser = .{ .id = parsed.value.browserId[0..36].* };
 
-        var url_buf: [128]u8 = undefined;
-        const url = try std.mem.print(&url_buf, "ws://127.0.0.1:{d}{s}", .{ self.address.getPort(), browser.path() });
+        var url_buf: [256]u8 = undefined;
+        const url = if (self.unix_path) |path|
+            try std.mem.print(&url_buf, "ws+unix://{s}:{s}", .{ path, browser.path() })
+        else
+            try std.mem.print(&url_buf, "ws://127.0.0.1:{d}{s}", .{ self.address.getPort(), browser.path() });
         try testing.expectEqualSlices(u8, url, parsed.value.webSocketDebuggerUrl);
         return browser;
     }
@@ -3958,7 +3972,7 @@ const LoopTest = struct {
     // Connects a client and runs the accept the loop would have run,
     // returning the client's end and the Connection the loop now owns.
     fn accept(self: *LoopTest) !struct { posix.socket_t, *Connection } {
-        const client = try sys_net.connect(&self.address);
+        const client = if (self.unix_path) |path| try connectUnix(path) else try sys_net.connect(&self.address);
         errdefer sys_net.close(client);
         // never block the suite on a response that isn't coming
         const timeout = std.mem.toBytes(posix.timeval{ .sec = 5, .usec = 0 });
@@ -3973,6 +3987,18 @@ const LoopTest = struct {
             return error.NotAccepted;
         }
         return .{ client, @fieldParentPtr("node", node) };
+    }
+
+    fn connectUnix(path: [:0]const u8) !posix.socket_t {
+        const client = try sys_net.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0);
+        errdefer sys_net.close(client);
+        var address: posix.sockaddr.un = std.mem.zeroes(posix.sockaddr.un);
+        address.family = posix.AF.UNIX;
+        @memcpy(address.path[0..path.len], path);
+        if (std.c.connect(client, @ptrCast(&address), @intCast(@offsetOf(posix.sockaddr.un, "path") + path.len + 1)) != 0) {
+            return error.ConnectFailed;
+        }
+        return client;
     }
 
     // macOS delivers loopback traffic asynchronously: right after connect()
@@ -4172,12 +4198,8 @@ test "server: unix listener accepts a client and removes owned socket on shutdow
     try testing.expectError(error.AddressInUse, Server.init(testing.test_app, .{ .unix = path }));
     try server.io_engine.monitorListener(server.listener);
 
-    const client = try sys_net.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0);
+    const client = try LoopTest.connectUnix(path);
     defer sys_net.close(client);
-    var address: posix.sockaddr.un = std.mem.zeroes(posix.sockaddr.un);
-    address.family = posix.AF.UNIX;
-    @memcpy(address.path[0..path.len], path);
-    try testing.expectEqual(0, std.c.connect(client, @ptrCast(&address), @intCast(@offsetOf(posix.sockaddr.un, "path") + path.len + 1)));
     try server.accept(lp.datetime.milliTimestamp(.boot));
     try testing.expect(server.http_connections.first != null);
 
@@ -5595,6 +5617,37 @@ test "server: a client that stops reading holds the others up once, then is let 
     // The browser closed A's socket: what it holds, then EOF.
     var drain: [64 * 1024]u8 = undefined;
     while (try posix.read(a.socket, &drain) != 0) {}
+}
+
+// On a Unix socket, a client that shuts its read side makes the next send to
+// it fail (EPIPE), while its write side stays open, so the loop reads no end.
+// The failed send shuts the link's socket, so the loop sees one and the
+// client leaves: the request paused at its Fetch goes on.
+test "server: a Unix-socket client that stops taking messages leaves" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(dir);
+    const path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/cdp.sock", .{dir}, 0);
+    defer testing.allocator.free(path);
+
+    var lt = try LoopTest.initUnix(path);
+    defer lt.deinit();
+    var browser = try lt.postBrowser("");
+    var b = try LoopClient.rejoin(&lt, browser.path());
+    defer b.deinit();
+    var a = try LoopClient.open(&lt, browser.path());
+    defer a.deinit();
+
+    var page = try b.newPage("about:blank");
+    var page_a = page;
+    try a.attach(&page_a);
+    (try a.command("Fetch.enable", "{\"patterns\":[{\"urlPattern\":\"*/dom1.html\"}]}", page_a.session())).deinit();
+    try sys_net.shutdown(a.socket, .recv);
+
+    const url = "http://127.0.0.1:9582/src/browser/tests/cdp/dom1.html";
+    _ = try b.sendCommand("Page.navigate", "{\"url\":\"" ++ url ++ "\"}", page.session());
+    try b.waitUrl(page.session(), url);
 }
 
 // A pauses a parser-blocking script, so its page waits with the script's
