@@ -5674,6 +5674,53 @@ test "server: waits on clients that stop reading don't trip the watchdog" {
     version.?.deinit();
 }
 
+// A command that waits, here LP.waitUntil, keeps serving the inbox while it
+// runs, other clients' commands included. A teardown there would free what
+// that command holds: B's Target.disposeBrowserContext frees the session A's
+// wait runs on. A teardown waits for the command to end instead, as it waits
+// for a sync wait, and so does what its client sent after it.
+test "server: a teardown waits for another client's command that waits" {
+    const Close = enum { close_target, dispose };
+    for ([_]Close{ .close_target, .dispose }) |close| {
+        errdefer std.debug.print("close: {s}\n", .{@tagName(close)});
+        var lt = try LoopTest.init();
+        defer lt.deinit();
+        var browser = try lt.postBrowser("");
+        var a = try LoopClient.rejoin(&lt, browser.path());
+        defer a.deinit();
+        var b = try LoopClient.open(&lt, browser.path());
+        defer b.deinit();
+
+        var page = try a.newPage("about:blank");
+        var other = try b.newPage("about:blank");
+        const contexts = try b.command("Target.getBrowserContexts", "{}", null);
+        defer contexts.deinit();
+        (try a.command("Fetch.enable", "{\"patterns\":[{\"urlPattern\":\"*/sync_import.js\"}]}", page.session())).deinit();
+        _ = try a.sendCommand("Page.navigate", "{\"url\":\"http://127.0.0.1:9582/src/browser/tests/cdp/async_fetch.html\"}", page.session());
+        (try a.waitEvent("Fetch.requestPaused")).deinit();
+
+        // the paused fetch keeps the network busy until the wait times out
+        const waiting = try a.sendCommand("LP.waitUntil", "{\"until\":\"networkidle\",\"timeout\":1500}", page.session());
+        lt.runFor(100);
+        var params_buf: [128]u8 = undefined;
+        const closing = switch (close) {
+            .close_target => try b.sendCommand("Target.closeTarget", try std.mem.print(&params_buf, "{{\"targetId\":\"{s}\"}}", .{other.target()}), null),
+            .dispose => try b.sendCommand("Target.disposeBrowserContext", try std.mem.print(&params_buf, "{{\"browserContextId\":\"{s}\"}}", .{contexts.value.object.get("result").?.object.get("browserContextIds").?.array.items[0].string}), null),
+        };
+        const early = try b.replyWithin(closing, 500);
+        defer if (early) |reply| reply.deinit();
+        try testing.expect(early == null);
+
+        const waited = try a.replyWithin(waiting, 5_000);
+        try testing.expect(waited != null);
+        waited.?.deinit();
+        const closed = try b.replyWithin(closing, 5_000);
+        try testing.expect(closed != null);
+        defer closed.?.deinit();
+        try testing.expect(closed.?.value.object.get("result") != null);
+    }
+}
+
 // A client that the browser let go, because a send to it failed, has its
 // commands still queued dropped with it: a tab it asked for would be made
 // with a reply that can't reach it, and nobody would close it.
