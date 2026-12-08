@@ -4352,17 +4352,25 @@ const LoopClient = struct {
     // ends, else null.
     fn replyWithin(self: *LoopClient, id: i64, ms: u64) !?std.json.Parsed(std.json.Value) {
         const end = lp.datetime.milliTimestamp(.boot) + ms;
+        while (try self.textBefore(end)) |data| {
+            const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, data, .{ .allocate = .alloc_always });
+            if (parsed.value.object.get("id")) |got| {
+                if (got.integer == id) {
+                    return parsed;
+                }
+            }
+            parsed.deinit();
+        }
+        return null;
+    }
+
+    // The next text message if it comes before `end` and before the socket
+    // ends, else null. Valid until the next read.
+    fn textBefore(self: *LoopClient, end: u64) !?[]const u8 {
         while (true) {
             if (try self.reader.next()) |msg| {
                 if (msg.type != .text) continue;
-                const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, msg.data, .{ .allocate = .alloc_always });
-                if (parsed.value.object.get("id")) |got| {
-                    if (got.integer == id) {
-                        return parsed;
-                    }
-                }
-                parsed.deinit();
-                continue;
+                return msg.data;
             }
             self.reader.compact();
             if (lp.datetime.milliTimestamp(.boot) >= end) {
@@ -4529,6 +4537,55 @@ const LoopClient = struct {
         const session_id = attached.value.object.get("result").?.object.get("sessionId").?.string;
         @memcpy(page.session_buf[0..session_id.len], session_id);
         page.session_len = session_id.len;
+    }
+
+    // Navigates the page of `session` to a fixture whose fetch Fetch on
+    // `pauser`'s `pause_session` pauses, so its network doesn't idle. Returns
+    // the paused request's id, in `buf`.
+    fn busyPage(self: *LoopClient, session: []const u8, pauser: *LoopClient, pause_session: []const u8, buf: []u8) ![]const u8 {
+        (try pauser.command("Fetch.enable", "{\"patterns\":[{\"urlPattern\":\"*/sync_import.js\"}]}", pause_session)).deinit();
+        _ = try self.sendCommand("Page.navigate", "{\"url\":\"http://127.0.0.1:9582/src/browser/tests/cdp/async_fetch.html\"}", session);
+        const paused = try pauser.waitEvent("Fetch.requestPaused");
+        defer paused.deinit();
+        const id = paused.value.object.get("params").?.object.get("requestId").?.string;
+        @memcpy(buf[0..id.len], id);
+        return buf[0..id.len];
+    }
+
+    // Sends `method` with `params` wrapped in Target.sendMessageToTarget on
+    // `session_id`, reads nothing, and returns the wrapped command's id.
+    fn sendWrapped(self: *LoopClient, session_id: []const u8, method: []const u8, params: []const u8) !i64 {
+        self.next_id += 1;
+        var message_buf: [512]u8 = undefined;
+        const message = try std.mem.print(&message_buf, "{{\"id\":{d},\"method\":\"{s}\",\"params\":{s}}}", .{ self.next_id, method, params });
+        var params_buf: [1024]u8 = undefined;
+        const wrapper = try std.mem.print(&params_buf, "{{\"sessionId\":\"{s}\",\"message\":{f}}}", .{ session_id, std.json.fmt(message, .{}) });
+        const id = self.next_id;
+        _ = try self.sendCommand("Target.sendMessageToTarget", wrapper, null);
+        return id;
+    }
+
+    // The reply to wrapped command `id` (see sendWrapped), carried by a
+    // Target.receivedMessageFromTarget, if it comes within `ms`, else null.
+    fn wrappedReplyWithin(self: *LoopClient, id: i64, ms: u64) !?std.json.Parsed(std.json.Value) {
+        const end = lp.datetime.milliTimestamp(.boot) + ms;
+        while (try self.textBefore(end)) |data| {
+            const event = try std.json.parseFromSlice(std.json.Value, testing.allocator, data, .{ .allocate = .alloc_always });
+            defer event.deinit();
+            const method = event.value.object.get("method") orelse continue;
+            if (!std.mem.eql(u8, method.string, "Target.receivedMessageFromTarget")) {
+                continue;
+            }
+            const message = event.value.object.get("params").?.object.get("message").?.string;
+            const reply = try std.json.parseFromSlice(std.json.Value, testing.allocator, message, .{ .allocate = .alloc_always });
+            if (reply.value.object.get("id")) |got| {
+                if (got.integer == id) {
+                    return reply;
+                }
+            }
+            reply.deinit();
+        }
+        return null;
     }
 
     // Reads until an event `method` arrives, and returns it.
@@ -5736,50 +5793,75 @@ fn drainSocket(socket: posix.socket_t) void {
     }
 }
 
-// A command that waits, here LP.waitUntil, keeps serving the inbox while it
-// runs, other clients' commands included. A teardown there would free what
-// that command holds: B's Target.disposeBrowserContext frees the session A's
-// wait runs on. A teardown waits for the command to end instead, as it waits
-// for a sync wait, and so does what its client sent after it.
-test "server: a teardown waits for another client's command that waits" {
-    const Close = enum { close_target, dispose };
-    for ([_]Close{ .close_target, .dispose }) |close| {
-        errdefer std.debug.print("close: {s}\n", .{@tagName(close)});
-        var lt = try LoopTest.init();
-        defer lt.deinit();
-        var browser = try lt.postBrowser("");
-        var a = try LoopClient.rejoin(&lt, browser.path());
-        defer a.deinit();
-        var b = try LoopClient.open(&lt, browser.path());
-        defer b.deinit();
+// A command that waits (LP.waitUntil, LP.waitForSelector) keeps serving the
+// inbox while it runs, other clients' commands included. A teardown of its
+// page or of its context there is answered at once, as in Chrome (measured,
+// Chrome 158), whether sent directly or wrapped in Target.sendMessageToTarget.
+// It frees nothing that command still uses: the command ends with an error
+// once its page is gone, and the context goes once it has (CDP.reap). Under
+// the test allocator a use after free crashes and a leak fails.
+test "server: a teardown under another client's command that waits is answered at once and frees nothing it uses" {
+    const Wait = enum { wait_until, wait_for_selector };
+    const Teardown = enum { dispose, dispose_wrapped, close_target, close_target_wrapped, page_close, page_close_wrapped };
+    for ([_]Wait{ .wait_until, .wait_for_selector }) |wait| {
+        for (std.enums.values(Teardown)) |teardown| {
+            errdefer std.debug.print("wait: {s}, teardown: {s}\n", .{ @tagName(wait), @tagName(teardown) });
+            var lt = try LoopTest.init();
+            defer lt.deinit();
+            var browser = try lt.postBrowser("");
+            var a = try LoopClient.rejoin(&lt, browser.path());
+            defer a.deinit();
+            var b = try LoopClient.open(&lt, browser.path());
+            defer b.deinit();
 
-        var page = try a.newPage("about:blank");
-        var other = try b.newPage("about:blank");
-        const contexts = try b.command("Target.getBrowserContexts", "{}", null);
-        defer contexts.deinit();
-        (try a.command("Fetch.enable", "{\"patterns\":[{\"urlPattern\":\"*/sync_import.js\"}]}", page.session())).deinit();
-        _ = try a.sendCommand("Page.navigate", "{\"url\":\"http://127.0.0.1:9582/src/browser/tests/cdp/async_fetch.html\"}", page.session());
-        (try a.waitEvent("Fetch.requestPaused")).deinit();
+            var page = try a.newPage("about:blank");
+            var page_b = page;
+            try b.attach(&page_b);
+            const contexts = try b.command("Target.getBrowserContexts", "{}", null);
+            defer contexts.deinit();
+            var id_buf: [64]u8 = undefined;
+            _ = try a.busyPage(page.session(), &a, page.session(), &id_buf);
 
-        // the paused fetch keeps the network busy until the wait times out
-        const waiting = try a.sendCommand("LP.waitUntil", "{\"until\":\"networkidle\",\"timeout\":1500}", page.session());
-        lt.runFor(100);
-        var params_buf: [128]u8 = undefined;
-        const closing = switch (close) {
-            .close_target => try b.sendCommand("Target.closeTarget", try std.mem.print(&params_buf, "{{\"targetId\":\"{s}\"}}", .{other.target()}), null),
-            .dispose => try b.sendCommand("Target.disposeBrowserContext", try std.mem.print(&params_buf, "{{\"browserContextId\":\"{s}\"}}", .{contexts.value.object.get("result").?.object.get("browserContextIds").?.array.items[0].string}), null),
-        };
-        const early = try b.replyWithin(closing, 500);
-        defer if (early) |reply| reply.deinit();
-        try testing.expect(early == null);
+            const waiting = switch (wait) {
+                .wait_until => try a.sendCommand("LP.waitUntil", "{\"until\":\"networkidle\",\"timeout\":3000}", page.session()),
+                .wait_for_selector => try a.sendCommand("LP.waitForSelector", "{\"selector\":\"#never\",\"timeout\":3000}", page.session()),
+            };
+            lt.runFor(100);
 
-        const waited = try a.replyWithin(waiting, 5_000);
-        try testing.expect(waited != null);
-        waited.?.deinit();
-        const closed = try b.replyWithin(closing, 5_000);
-        try testing.expect(closed != null);
-        defer closed.?.deinit();
-        try testing.expect(closed.?.value.object.get("result") != null);
+            var params_buf: [128]u8 = undefined;
+            const params = switch (teardown) {
+                .dispose, .dispose_wrapped => try std.mem.print(&params_buf, "{{\"browserContextId\":\"{s}\"}}", .{contexts.value.object.get("result").?.object.get("browserContextIds").?.array.items[0].string}),
+                .close_target, .close_target_wrapped => try std.mem.print(&params_buf, "{{\"targetId\":\"{s}\"}}", .{page.target()}),
+                .page_close, .page_close_wrapped => "{}",
+            };
+            const closed = switch (teardown) {
+                .dispose => try b.replyWithin(try b.sendCommand("Target.disposeBrowserContext", params, null), 500),
+                .close_target => try b.replyWithin(try b.sendCommand("Target.closeTarget", params, null), 500),
+                .page_close => try b.replyWithin(try b.sendCommand("Page.close", params, page_b.session()), 500),
+                .dispose_wrapped => try b.wrappedReplyWithin(try b.sendWrapped(page_b.session(), "Target.disposeBrowserContext", params), 500),
+                .close_target_wrapped => try b.wrappedReplyWithin(try b.sendWrapped(page_b.session(), "Target.closeTarget", params), 500),
+                .page_close_wrapped => try b.wrappedReplyWithin(try b.sendWrapped(page_b.session(), "Page.close", params), 500),
+            };
+            try testing.expect(closed != null);
+            defer closed.?.deinit();
+            if (teardown != .dispose_wrapped) {
+                // Chrome refuses a dispose sent on a page session ("Not
+                // allowed"). Here it runs, and must free nothing A uses.
+                try testing.expect(closed.?.value.object.get("result") != null);
+            }
+
+            // A's command ends, with an error: its page is gone.
+            const waited = try a.replyWithin(waiting, 500);
+            try testing.expect(waited != null);
+            defer waited.?.deinit();
+            try testing.expect(waited.?.value.object.get("error") != null);
+
+            // The browser goes on: B makes a tab, in a new context after a
+            // dispose, and runs script in it.
+            const fresh = try b.newPage("about:blank");
+            var buf: [16]u8 = undefined;
+            try testing.expectEqualSlices(u8, "2", try b.evaluate(fresh.session(), "1 + 1", &buf));
+        }
     }
 }
 
