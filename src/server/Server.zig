@@ -4293,6 +4293,12 @@ const LoopClient = struct {
         sys_net.close(self.socket);
     }
 
+    // Sends each frame at once. With Nagle, a small frame waits for the ACK of
+    // the one before it, so two frames sent in a row reach the loop apart.
+    fn noDelay(self: *const LoopClient) !void {
+        try posix.setsockopt(self.socket, posix.IPPROTO.TCP, posix.TCP.NODELAY, &std.mem.toBytes(@as(c_int, 1)));
+    }
+
     // A masked frame with a zero mask, which leaves the payload as is.
     fn sendFrame(self: *const LoopClient, opcode: u8, payload: []const u8) !void {
         var frame: [512]u8 = undefined;
@@ -6525,4 +6531,60 @@ test "server: Target.createTarget after awaiting Target.disposeBrowserContext su
     const waited = try a.replyWithin(waiting, 1_000);
     try testing.expect(waited != null);
     waited.?.deinit();
+}
+
+// B sends Target.createTarget right behind its dispose of the context A's
+// command waits in, without reading the dispose's answer. The dispose ends
+// A's command, and the create runs once it has. As in Chrome (measured,
+// Chrome 158) it makes the tab, here in a new context.
+test "server: a create pipelined right behind a dispose under another client's wait makes the tab" {
+    const Wait = enum { wait_until, wait_for_selector };
+    for ([_]Wait{ .wait_until, .wait_for_selector }) |wait| {
+        errdefer std.debug.print("wait: {s}\n", .{@tagName(wait)});
+        var lt = try LoopTest.init();
+        defer lt.deinit();
+        var browser = try lt.postBrowser("");
+        var a = try LoopClient.rejoin(&lt, browser.path());
+        defer a.deinit();
+        var b = try LoopClient.open(&lt, browser.path());
+        defer b.deinit();
+        try b.noDelay();
+
+        var page = try a.newPage("about:blank");
+        const contexts = try b.command("Target.getBrowserContexts", "{}", null);
+        defer contexts.deinit();
+        var id_buf: [64]u8 = undefined;
+        _ = try a.busyPage(page.session(), &a, page.session(), &id_buf);
+        const waiting = switch (wait) {
+            .wait_until => try a.sendCommand("LP.waitUntil", "{\"until\":\"networkidle\",\"timeout\":6000}", page.session()),
+            .wait_for_selector => try a.sendCommand("LP.waitForSelector", "{\"selector\":\"#never\",\"timeout\":6000}", page.session()),
+        };
+        lt.runFor(100);
+
+        var params_buf: [128]u8 = undefined;
+        const context_id = contexts.value.object.get("result").?.object.get("browserContextIds").?.array.items[0].string;
+        const disposing = try b.sendCommand("Target.disposeBrowserContext", try std.mem.print(&params_buf, "{{\"browserContextId\":\"{s}\"}}", .{context_id}), null);
+        const creating = try b.sendCommand("Target.createTarget", "{\"url\":\"about:blank\"}", null);
+
+        const disposed = try b.replyWithin(disposing, 500);
+        try testing.expect(disposed != null);
+        defer disposed.?.deinit();
+        try testing.expect(disposed.?.value.object.get("result") != null);
+        const created = try b.replyWithin(creating, 500);
+        try testing.expect(created != null);
+        defer created.?.deinit();
+        errdefer std.debug.print("createTarget: {f}\n", .{std.json.fmt(created.?.value, .{})});
+        try testing.expect(created.?.value.object.get("result") != null);
+
+        const waited = try a.replyWithin(waiting, 500);
+        try testing.expect(waited != null);
+        defer waited.?.deinit();
+        try testing.expect(waited.?.value.object.get("error") != null);
+
+        // The new tab runs script.
+        var fresh: LoopClient.Page = .init(created.?.value.object.get("result").?.object.get("targetId").?.string, "");
+        try b.attach(&fresh);
+        var buf: [16]u8 = undefined;
+        try testing.expectEqualSlices(u8, "2", try b.evaluate(fresh.session(), "1 + 1", &buf));
+    }
 }
