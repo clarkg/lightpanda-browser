@@ -290,6 +290,14 @@ pub fn liveClient(self: *CDP, id: Client.Id) ?*Client {
     return if (client.state == .live) client else null;
 }
 
+// The live client whose commands still dispatch. A send to it that failed
+// closed its link, and its leave follows (the loop pushes its .disconnect):
+// what it queued before that is dropped, changing nothing.
+fn commandClient(self: *CDP, id: Client.Id) ?*Client {
+    const client = self.liveClient(id) orelse return null;
+    return if (client.link.closed) null else client;
+}
+
 // Worker thread. WebSocket `id` closed, or its peer went away. A private
 // browser ends with it: returns true. A client of a shared browser leaves,
 // and the browser goes on.
@@ -323,7 +331,7 @@ pub fn interruptsSyncWait(self: *CDP, msg: *const Inbox.Message, wait: *const Ht
         else => return false,
     };
     const teardown = std.meta.stringToEnum(Teardown, input.method) orelse return false;
-    const client = self.liveClient(msg.client) orelse return false;
+    const client = self.commandClient(msg.client) orelse return false;
     const bc = &(self.browser_context orelse return false);
     // As dispatchParsed resolves the session: another client's, an unknown
     // or a detached one is refused, and STARTUP closes no page.
@@ -396,7 +404,7 @@ pub fn onMessage(self: *CDP, client_id: Client.Id, c: *Inbox.Message.Cdp) anyerr
 
     // A sync wait pops a client's .disconnect ahead of its earlier commands,
     // which then find it gone.
-    const client = self.liveClient(client_id) orelse return;
+    const client = self.commandClient(client_id) orelse return;
     const arena = &self.message_arena;
     defer self.resetMessageArena();
     return self.dispatchParsed(arena.allocator(), client, .{ .client = client }, c.raw, c.input, null);
