@@ -1952,6 +1952,31 @@ test "cdp.page: commands after the oldest session detaches use the sessions left
     try ctx.expectSentResult(.{ .result = .{ .value = "?sessionless" } }, .{ .id = 4, .session_id = "SID-AUX" });
 }
 
+// Chrome 158: a browser session has no Page domain. A navigation sent on one
+// is answered there as an unknown method, and the page stays where it was.
+test "cdp.page: a navigation sent on a browser session is refused and starts nothing" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-BN", .url = "cdp/dom1.html", .target_id = "FID-00000000BN".*, .session_id = "SID-PAGE" });
+    const target = try testing.firstTarget(bc);
+    var runner = target.session.runner(.{});
+    try ctx.processMessage(.{ .id = 1, .method = "Page.navigate", .sessionId = "SID-PAGE", .params = .{ .url = "http://127.0.0.1:9582/src/browser/tests/cdp/dom1.html?second" } });
+    try runner.waitForFrame(target.frame_id.?, 2000, .{ .until = .done });
+    try ctx.processMessage(.{ .id = 2, .method = "Target.attachToBrowserTarget" });
+    try ctx.expectSentResult(.{ .sessionId = "BSID-1" }, .{ .id = 2 });
+
+    try ctx.processMessage(.{ .id = 3, .method = "Page.navigate", .sessionId = "BSID-1", .params = .{ .url = "http://127.0.0.1:9582/src/browser/tests/cdp/dom1.html?navigated" } });
+    try ctx.expectSent(.{ .id = 3, .@"error" = .{ .code = -32601, .message = "'Page.navigate' wasn't found" }, .sessionId = "BSID-1" }, .{});
+    try ctx.processMessage(.{ .id = 4, .method = "Page.reload", .sessionId = "BSID-1" });
+    try ctx.expectSent(.{ .id = 4, .@"error" = .{ .code = -32601, .message = "'Page.reload' wasn't found" }, .sessionId = "BSID-1" }, .{});
+    try ctx.processMessage(.{ .id = 5, .method = "Page.navigateToHistoryEntry", .sessionId = "BSID-1", .params = .{ .entryId = 1 } });
+    try ctx.expectSent(.{ .id = 5, .@"error" = .{ .code = -32601, .message = "'Page.navigateToHistoryEntry' wasn't found" }, .sessionId = "BSID-1" }, .{});
+
+    try runner.waitForFrame(target.frame_id.?, 2000, .{ .until = .done });
+    try std.testing.expectEqualStrings("http://127.0.0.1:9582/src/browser/tests/cdp/dom1.html?second", target.mainFrame().?.url);
+}
+
 // As in Chrome, a tab whose oldest session detached keeps sending each session
 // left the Page, lifecycle, Network and Runtime events it enabled, and runs its
 // init scripts.
