@@ -829,6 +829,46 @@ test "cdp.browser: detaching the download session resets the download behavior" 
     try testing.expectEqual(false, bc.session.download_events_enabled);
 }
 
+// A browser session's detach leaves the download behavior it set: its events
+// keep that browser session's id.
+test "cdp.browser: download events keep a browser session's id after it detaches" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const download_path = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(download_path);
+
+    const bc = try ctx.loadBrowserContext(.{
+        .session_id = "SID-DL",
+        .target_id = "TID-00000000DL".*,
+    });
+
+    try ctx.processMessage(.{ .id = 1, .method = "Target.attachToBrowserTarget" });
+    try ctx.expectSentResult(.{ .sessionId = "BSID-1" }, .{ .id = 1 });
+    try ctx.processMessage(.{
+        .id = 2,
+        .method = "Browser.setDownloadBehavior",
+        .sessionId = "BSID-1",
+        .params = .{ .behavior = "allow", .downloadPath = download_path, .eventsEnabled = true },
+    });
+    try ctx.expectSentResult(null, .{ .id = 2, .session_id = "BSID-1" });
+    try ctx.processMessage(.{ .id = 3, .method = "Target.detachFromTarget", .params = .{ .sessionId = "BSID-1" } });
+    try ctx.expectSentResult(null, .{ .id = 3 });
+    ctx.cdp().reap();
+
+    const frame = (try bc.session.createPage()).frame().?;
+    try frame.navigate("http://127.0.0.1:9582/download/report.csv", .{});
+    try testing.waitForPage(bc);
+
+    try ctx.expectSentEvent("Browser.downloadWillBegin", .{
+        .url = "http://127.0.0.1:9582/download/report.csv",
+        .suggestedFilename = "report.csv",
+    }, .{ .session_id = "BSID-1" });
+    try ctx.expectSentEvent("Browser.downloadProgress", .{ .state = "completed" }, .{ .session_id = "BSID-1" });
+}
+
 test "cdp.browser: reaping a detached session keeps the download behavior a new session with its id set" {
     var ctx = try testing.context();
     defer ctx.deinit();

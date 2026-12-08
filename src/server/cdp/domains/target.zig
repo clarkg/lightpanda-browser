@@ -1015,6 +1015,30 @@ test "cdp.target: each attachToBrowserTarget opens its own session" {
     try ctx.expectSentResult(.{ .sessionId = "SID-2" }, .{ .id = 10, .session_id = "BSID-1" });
 }
 
+// Ids are never reused: an id the client dropped never names a new session.
+test "cdp.target: a detached session's id is not given again" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    _ = try ctx.loadBrowserContext(.{ .id = "BID-9", .target_id = "TID-000000000B".* });
+
+    try ctx.processMessage(.{ .id = 1, .method = "Target.attachToBrowserTarget" });
+    try ctx.expectSentResult(.{ .sessionId = "BSID-1" }, .{ .id = 1 });
+    try ctx.processMessage(.{ .id = 2, .method = "Target.detachFromTarget", .params = .{ .sessionId = "BSID-1" } });
+    try ctx.expectSentResult(null, .{ .id = 2 });
+    try ctx.processMessage(.{ .id = 3, .method = "Target.attachToBrowserTarget" });
+    try ctx.expectSentResult(.{ .sessionId = "BSID-2" }, .{ .id = 3 });
+
+    try ctx.processMessage(.{ .id = 4, .method = "Target.attachToTarget", .params = .{ .targetId = "TID-000000000B" } });
+    try ctx.expectSentResult(.{ .sessionId = "SID-1" }, .{ .id = 4 });
+    try ctx.processMessage(.{ .id = 5, .method = "Target.detachFromTarget", .params = .{ .sessionId = "SID-1" } });
+    try ctx.expectSentResult(null, .{ .id = 5 });
+    ctx.cdp().reap();
+    try ctx.processMessage(.{ .id = 6, .method = "Target.attachToTarget", .params = .{ .targetId = "TID-000000000B" } });
+    try ctx.expectSentResult(.{ .sessionId = "SID-2" }, .{ .id = 6 });
+    try ctx.processMessage(.{ .id = 7, .method = "Target.getBrowserContexts", .sessionId = "SID-1" });
+    try ctx.expectSentError(-32001, "Unknown sessionId", .{ .id = 7 });
+}
+
 test "cdp.target: closeTarget" {
     var ctx = try testing.context();
     defer ctx.deinit();
