@@ -87,6 +87,15 @@ pub fn interruptsSyncWait(self: *const Driver, msg: *Inbox.Message, wait: *const
     };
 }
 
+// Worker thread, under the inbox's lock. Whether `msg` waits in the inbox,
+// with what its client sent after it.
+pub fn holdsBack(self: *const Driver, msg: *Inbox.Message) bool {
+    return switch (self.impl) {
+        .cdp => |cdp| cdp.holdsBack(msg),
+        .bidi => false,
+    };
+}
+
 // server loop. The loop shuts the link's read side itself (Server.Worker
 // owns that pointer); this only stops the JS.
 pub fn shutdown(self: *const Driver) void {

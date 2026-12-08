@@ -678,8 +678,8 @@ fn sampleIdle(self: *Client, now: u64) void {
 }
 
 // What client messages drainInbox is allowed to dispatch this tick.
-//   .all       — outer event loop (Runner.tick). Safe to dispatch
-//                everything; the JS stack is empty.
+//   .all       — outer event loop (Runner.tick). The JS stack is empty;
+//                what the driver holds back (Driver.holdsBack) waits.
 //   .sync_wait — reachable from inside a JS callback (syncRequest,
 //                waitForImport). The JS callstack above us holds
 //                refs to page / session / V8 state; dispatching a
@@ -1747,7 +1747,7 @@ fn drainInbox(self: *Client, mode: DrainMode) !void {
     const inbox = driver.inbox;
     while (true) {
         const msg = switch (mode) {
-            .all => inbox.pop(),
+            .all => inbox.popUnheld(driver, Driver.holdsBack),
             .sync_wait => inbox.popIf(allowDuringSyncWait),
             .terminal => inbox.popIf(isTerminal),
         } orelse return;

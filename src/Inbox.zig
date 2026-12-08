@@ -154,6 +154,32 @@ pub fn popIf(self: *Inbox, predicate: *const fn (*Message) bool) ?*Message {
     return null;
 }
 
+// Pops the first message `holds` doesn't keep in the queue, in FIFO order. A
+// client with a message kept has its later ones kept too, so no client's
+// messages are taken out of order.
+pub fn popUnheld(self: *Inbox, context: anytype, comptime holds: fn (@TypeOf(context), *Message) bool) ?*Message {
+    self.mutex.lockUncancelable(lp.io);
+    defer self.mutex.unlock(lp.io);
+    var held: [32]ClientId = undefined;
+    var held_count: usize = 0;
+    var it = self.queue.first;
+    while (it) |node| : (it = node.next) {
+        const msg: *Message = @fieldParentPtr("node", node);
+        if (std.mem.findScalar(ClientId, held[0..held_count], msg.client) != null) {
+            continue;
+        }
+        if (!holds(context, msg)) {
+            return self.take(node);
+        }
+        if (held_count == held.len) {
+            return null;
+        }
+        held[held_count] = msg.client;
+        held_count += 1;
+    }
+    return null;
+}
+
 pub const Message = struct {
     arena: *lp.Arena,
     // The websocket it came from, or the one it's about (.link, .disconnect).
@@ -527,4 +553,44 @@ test "Inbox: a departed client's queued bytes stay its own" {
     }
     try testing.expectEqual(0, inbox.clientBytes(1));
     try testing.expectEqual(0, inbox.clientBytes(2));
+}
+
+test "Inbox: popUnheld keeps a held client's later messages and takes the others in order" {
+    const arena_pool = &testing.test_app.arena_pool;
+    var inbox: Inbox = .init(testing.allocator);
+    defer inbox.deinit();
+
+    // client 1: a held disconnect, then a ping; client 2: two pings
+    const pushes = [_]struct { client: ClientId, ping: ?[]const u8 }{
+        .{ .client = 1, .ping = null },
+        .{ .client = 2, .ping = "2a" },
+        .{ .client = 1, .ping = "1b" },
+        .{ .client = 2, .ping = "2b" },
+    };
+    for (pushes) |p| {
+        const arena = try arena_pool.acquire(.tiny, "popUnheld test");
+        inbox.push(arena, p.client, if (p.ping) |ping| .{ .ping = try arena.dupe(u8, ping) } else .{ .disconnect = null });
+    }
+
+    const Holds = struct {
+        fn disconnects(_: void, msg: *Message) bool {
+            return msg.payload == .disconnect;
+        }
+    };
+    for ([_][]const u8{ "2a", "2b" }) |expected| {
+        const m = inbox.popUnheld({}, Holds.disconnects).?;
+        defer m.deinit();
+        try testing.expectEqual(expected, m.payload.ping);
+    }
+    try testing.expect(inbox.popUnheld({}, Holds.disconnects) == null);
+
+    // once nothing is held, client 1's come in their order
+    {
+        const m = inbox.pop().?;
+        defer m.deinit();
+        try testing.expect(m.payload == .disconnect);
+    }
+    const m = inbox.pop().?;
+    defer m.deinit();
+    try testing.expectEqual("1b", m.payload.ping);
 }

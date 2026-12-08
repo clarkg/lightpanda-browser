@@ -317,6 +317,20 @@ pub fn disconnect(self: *CDP, id: Client.Id) bool {
 // The commands that close a page.
 const Teardown = enum { @"Target.closeTarget", @"Page.close", @"Target.disposeBrowserContext" };
 
+// Worker thread. Whether `msg` waits in the inbox. A command that waits
+// (LP.waitUntil, LP.waitForSelector, ...) serves the inbox while it runs, and
+// a teardown run there would free the target or the session that command
+// holds. It runs once that command is done, as it runs once a sync wait is.
+pub fn holdsBack(self: *const CDP, msg: *const Inbox.Message) bool {
+    if (self.command_depth == 0) {
+        return false;
+    }
+    return switch (msg.payload) {
+        .cdp => |*c| std.meta.stringToEnum(Teardown, c.input.method) != null,
+        else => false,
+    };
+}
+
 // Worker thread. Whether `msg`, queued during sync wait `wait`, ends it. A
 // client's close or disconnect doesn't: its leave runs inside the wait (leave)
 // and hands on what it paused. A teardown ends it only when dispatch will run
