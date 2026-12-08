@@ -1709,6 +1709,241 @@ fn createWaitingTarget(ctx: *testing.TestContext) !*CDP.Target {
     return target;
 }
 
+// The messages sent so far.
+fn sentCount(ctx: *testing.TestContext) !usize {
+    try ctx.read();
+    return ctx.received.items.len;
+}
+
+// The page attachments and detachments sent from message `from` on, as
+// "<envelope>+<session>" and "<envelope>-<session>", where the envelope is the
+// browser session the event was sent on, or "root". A trailing "!" marks
+// waitingForDebugger.
+fn attachLog(ctx: *testing.TestContext, from: usize) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(testing.arena_allocator);
+    var i = from;
+    while (try ctx.getSentMessage(i)) |msg| : (i += 1) {
+        const method = (msg.object.get("method") orelse continue).string;
+        const sign: u8 = if (std.mem.eql(u8, method, "Target.attachedToTarget"))
+            '+'
+        else if (std.mem.eql(u8, method, "Target.detachedFromTarget"))
+            '-'
+        else
+            continue;
+        const params = msg.object.get("params").?.object;
+        if (params.get("targetInfo")) |info| {
+            if (!std.mem.eql(u8, info.object.get("type").?.string, "page")) continue;
+        }
+        if (out.written().len > 0) try out.writer.writeByte(' ');
+        const envelope = if (msg.object.get("sessionId")) |sid| sid.string else "root";
+        try out.writer.print("{s}{c}{s}", .{ envelope, sign, params.get("sessionId").?.string });
+        if (params.get("waitingForDebugger")) |waiting| {
+            if (waiting.bool) try out.writer.writeByte('!');
+        }
+    }
+    return out.written();
+}
+
+// Whether `target`'s first navigation still waits after a runner tick.
+fn navigationHeld(target: *CDP.Target) !bool {
+    var runner = target.session.runner(.{});
+    _ = try runner.tickForFrame(target.frame_id.?, 20, .{ .until = .done });
+    return std.mem.eql(u8, "about:blank", target.mainFrame().?.url);
+}
+
+fn expectNavigationRuns(target: *CDP.Target) !void {
+    var runner = target.session.runner(.{});
+    try runner.waitForFrame(target.frame_id.?, 2000, .{ .until = .done });
+    try std.testing.expectEqualStrings(startup_url, target.mainFrame().?.url);
+}
+
+const auto_on = .{ .autoAttach = true, .waitForDebuggerOnStart = false };
+const auto_wait = .{ .autoAttach = true, .waitForDebuggerOnStart = true };
+const auto_off = .{ .autoAttach = false, .waitForDebuggerOnStart = false };
+
+// Playwright keeps root auto-attach on while a helper's browser session
+// turns its own on and off. As in Chrome, each scope attaches a new page with
+// a session of its own, and turning one off leaves the other.
+test "cdp.target: each scope auto-attaches a new page with its own session" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    _ = try ctx.loadBrowserContext(.{});
+    try ctx.processMessage(.{ .id = 1, .method = "Target.setAutoAttach", .params = auto_on });
+    try ctx.processMessage(.{ .id = 2, .method = "Target.attachToBrowserTarget" });
+    try ctx.processMessage(.{ .id = 3, .method = "Target.setAutoAttach", .sessionId = "BSID-1", .params = auto_on });
+
+    var mark = try sentCount(&ctx);
+    try ctx.processMessage(.{ .id = 4, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
+    try std.testing.expectEqualStrings("root+SID-1 BSID-1+SID-2", try attachLog(&ctx, mark));
+
+    mark = try sentCount(&ctx);
+    try ctx.processMessage(.{ .id = 5, .method = "Target.setAutoAttach", .sessionId = "BSID-1", .params = auto_off });
+    try std.testing.expectEqualStrings("BSID-1-SID-2", try attachLog(&ctx, mark));
+
+    mark = try sentCount(&ctx);
+    try ctx.processMessage(.{ .id = 6, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
+    try std.testing.expectEqualStrings("root+SID-3", try attachLog(&ctx, mark));
+}
+
+test "cdp.target: the root turning auto-attach off keeps a browser session's" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    _ = try ctx.loadBrowserContext(.{});
+    try ctx.processMessage(.{ .id = 1, .method = "Target.setAutoAttach", .params = auto_on });
+    try ctx.processMessage(.{ .id = 2, .method = "Target.attachToBrowserTarget" });
+    try ctx.processMessage(.{ .id = 3, .method = "Target.setAutoAttach", .sessionId = "BSID-1", .params = auto_on });
+    try ctx.processMessage(.{ .id = 4, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
+
+    var mark = try sentCount(&ctx);
+    try ctx.processMessage(.{ .id = 5, .method = "Target.setAutoAttach", .params = auto_off });
+    try std.testing.expectEqualStrings("root-SID-1", try attachLog(&ctx, mark));
+    try ctx.expectSentResult(null, .{ .id = 5 });
+
+    mark = try sentCount(&ctx);
+    try ctx.processMessage(.{ .id = 6, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
+    try std.testing.expectEqualStrings("BSID-1+SID-3", try attachLog(&ctx, mark));
+}
+
+// Chrome holds the page until every waiting attachment resumed through its
+// own session. A resume through another session releases nothing.
+test "cdp.target: a page waits until each waiting attachment resumes" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    _ = try ctx.loadBrowserContext(.{});
+    try ctx.processMessage(.{ .id = 1, .method = "Target.setAutoAttach", .params = auto_wait });
+    try ctx.processMessage(.{ .id = 2, .method = "Target.attachToBrowserTarget" });
+    try ctx.processMessage(.{ .id = 3, .method = "Target.setAutoAttach", .sessionId = "BSID-1", .params = auto_wait });
+
+    var mark = try sentCount(&ctx);
+    try ctx.processMessage(.{ .id = 4, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
+    try std.testing.expectEqualStrings("root+SID-1! BSID-1+SID-2!", try attachLog(&ctx, mark));
+    const target = try testing.firstTarget(&ctx.cdp().browser_context.?);
+
+    mark = try sentCount(&ctx);
+    try ctx.processMessage(.{ .id = 5, .method = "Target.attachToTarget", .params = .{ .targetId = &target.target_id.? } });
+    try std.testing.expectEqualStrings("root+SID-3", try attachLog(&ctx, mark));
+
+    try ctx.processMessage(.{ .id = 6, .method = "Page.navigate", .sessionId = "SID-3", .params = .{ .url = startup_url } });
+    try ctx.processMessage(.{ .id = 7, .method = "Runtime.runIfWaitingForDebugger", .sessionId = "SID-3" });
+    try ctx.expectSentResult(null, .{ .id = 7, .session_id = "SID-3" });
+    try testing.expect(try navigationHeld(target));
+    try ctx.processMessage(.{ .id = 8, .method = "Runtime.runIfWaitingForDebugger" });
+    try ctx.expectSentResult(null, .{ .id = 8 });
+    try testing.expect(try navigationHeld(target));
+    try ctx.processMessage(.{ .id = 9, .method = "Runtime.runIfWaitingForDebugger", .sessionId = "SID-1" });
+    try ctx.expectSentResult(null, .{ .id = 9, .session_id = "SID-1" });
+    try testing.expect(try navigationHeld(target));
+
+    try ctx.processMessage(.{ .id = 10, .method = "Runtime.runIfWaitingForDebugger", .sessionId = "SID-2" });
+    try expectNavigationRuns(target);
+    try ctx.expectSentResult(.{ .frameId = &target.target_id.? }, .{ .id = 6, .session_id = "SID-3" });
+}
+
+test "cdp.target: a scope turning auto-attach off releases only its own waits" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    _ = try ctx.loadBrowserContext(.{});
+    try ctx.processMessage(.{ .id = 1, .method = "Target.setAutoAttach", .params = auto_wait });
+    try ctx.processMessage(.{ .id = 2, .method = "Target.attachToBrowserTarget" });
+    try ctx.processMessage(.{ .id = 3, .method = "Target.setAutoAttach", .sessionId = "BSID-1", .params = auto_wait });
+    try ctx.processMessage(.{ .id = 4, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
+    const target = try testing.firstTarget(&ctx.cdp().browser_context.?);
+    try ctx.processMessage(.{ .id = 5, .method = "Page.navigate", .sessionId = "SID-1", .params = .{ .url = startup_url } });
+
+    const mark = try sentCount(&ctx);
+    try ctx.processMessage(.{ .id = 6, .method = "Target.setAutoAttach", .sessionId = "BSID-1", .params = auto_off });
+    try std.testing.expectEqualStrings("BSID-1-SID-2", try attachLog(&ctx, mark));
+    try testing.expect(try navigationHeld(target));
+
+    try ctx.processMessage(.{ .id = 7, .method = "Runtime.runIfWaitingForDebugger", .sessionId = "SID-1" });
+    try expectNavigationRuns(target);
+}
+
+// Chrome C11. Detaching a browser session ends its scope: its waits are
+// released, and every session attached through it, automatically or not,
+// goes with it. Only the browser session's own detach is sent.
+test "cdp.target: a browser session's detach ends its scope" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try ctx.loadBrowserContext(.{});
+    try ctx.processMessage(.{ .id = 1, .method = "Target.setAutoAttach", .params = auto_on });
+    try ctx.processMessage(.{ .id = 2, .method = "Target.attachToBrowserTarget" });
+    try ctx.processMessage(.{ .id = 3, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
+    const t0 = try testing.firstTarget(bc);
+    try ctx.processMessage(.{ .id = 4, .method = "Target.attachToTarget", .sessionId = "BSID-1", .params = .{ .targetId = &t0.target_id.? } });
+    try ctx.expectSentResult(.{ .sessionId = "SID-2" }, .{ .id = 4, .session_id = "BSID-1" });
+
+    var mark = try sentCount(&ctx);
+    try ctx.processMessage(.{ .id = 5, .method = "Target.setAutoAttach", .sessionId = "BSID-1", .params = auto_wait });
+    try std.testing.expectEqualStrings("BSID-1+SID-3", try attachLog(&ctx, mark));
+
+    mark = try sentCount(&ctx);
+    try ctx.processMessage(.{ .id = 6, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
+    try std.testing.expectEqualStrings("root+SID-4 BSID-1+SID-5!", try attachLog(&ctx, mark));
+    const t1 = bc.targets.items[1];
+    try ctx.processMessage(.{ .id = 7, .method = "Page.navigate", .sessionId = "SID-4", .params = .{ .url = startup_url } });
+    try testing.expect(try navigationHeld(t1));
+
+    mark = try sentCount(&ctx);
+    try ctx.processMessage(.{ .id = 8, .method = "Target.detachFromTarget", .params = .{ .sessionId = "BSID-1" } });
+    try ctx.expectSentResult(null, .{ .id = 8 });
+    try std.testing.expectEqualStrings("root-BSID-1", try attachLog(&ctx, mark));
+    try expectNavigationRuns(t1);
+
+    for ([_][]const u8{ "SID-2", "SID-3", "SID-5" }, 20..) |sid, msg_id| {
+        try ctx.processMessage(.{ .id = msg_id, .method = "Runtime.evaluate", .sessionId = sid, .params = .{ .expression = "1" } });
+        try ctx.expectSentError(-32001, "Unknown sessionId", .{ .id = msg_id });
+    }
+    try ctx.processMessage(.{ .id = 30, .method = "Runtime.evaluate", .sessionId = "SID-1", .params = .{ .expression = "1" } });
+    try ctx.expectSentResult(.{ .result = .{ .type = "number", .value = 1 } }, .{ .id = 30, .session_id = "SID-1" });
+}
+
+// Chrome C3. Turning auto-attach on attaches every existing page the scope
+// has no automatic session on, an explicit session notwithstanding, without
+// a wait. Turning it on again attaches nothing more.
+test "cdp.target: turning auto-attach on attaches the existing pages" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try ctx.loadBrowserContext(.{});
+    try ctx.processMessage(.{ .id = 1, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
+    try ctx.processMessage(.{ .id = 2, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
+    const t1 = bc.targets.items[0];
+    const t2 = bc.targets.items[1];
+    try ctx.processMessage(.{ .id = 3, .method = "Target.attachToTarget", .params = .{ .targetId = &t1.target_id.? } });
+
+    var mark = try sentCount(&ctx);
+    try ctx.processMessage(.{ .id = 4, .method = "Target.setAutoAttach", .params = auto_wait });
+    try std.testing.expectEqualStrings("root+SID-2 root+SID-3", try attachLog(&ctx, mark));
+    try ctx.expectSentResult(null, .{ .id = 4, .index = mark + 2 });
+
+    try ctx.processMessage(.{ .id = 5, .method = "Page.navigate", .sessionId = "SID-3", .params = .{ .url = startup_url } });
+    try expectNavigationRuns(t2);
+
+    mark = try sentCount(&ctx);
+    try ctx.processMessage(.{ .id = 6, .method = "Target.setAutoAttach", .params = auto_wait });
+    try std.testing.expectEqualStrings("", try attachLog(&ctx, mark));
+
+    try ctx.processMessage(.{ .id = 7, .method = "Target.attachToBrowserTarget" });
+    mark = try sentCount(&ctx);
+    try ctx.processMessage(.{ .id = 8, .method = "Target.setAutoAttach", .sessionId = "BSID-1", .params = auto_on });
+    try std.testing.expectEqualStrings("BSID-1+SID-4 BSID-1+SID-5", try attachLog(&ctx, mark));
+}
+
+// The STARTUP placeholder stands for the root's first tab. A browser
+// session's auto-attach doesn't announce it, and the root's still does.
+test "cdp.target: a browser session's auto-attach doesn't announce the STARTUP placeholder" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    try ctx.processMessage(.{ .id = 1, .method = "Target.attachToBrowserTarget" });
+    try ctx.processMessage(.{ .id = 2, .method = "Target.setAutoAttach", .sessionId = "BSID-1", .params = auto_on });
+    try ctx.expectSentResult(null, .{ .id = 2, .index = 2, .session_id = "BSID-1" });
+    try ctx.expectSentCount(3);
+
+    try ctx.processMessage(.{ .id = 3, .method = "Target.setAutoAttach", .params = auto_on });
+    try ctx.expectSentEvent("Target.attachedToTarget", .{ .sessionId = "STARTUP" }, .{ .index = 3 });
+    try ctx.expectSentResult(null, .{ .id = 3, .index = 4 });
+}
+
 test "cdp.target: several targets in one browser context" {
     var ctx = try testing.context();
     defer ctx.deinit();
