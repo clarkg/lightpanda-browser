@@ -1020,7 +1020,7 @@ test "cdp.target: each attachToBrowserTarget opens its own session" {
     try ctx.processMessage(.{ .id = 7, .method = "Target.getBrowserContexts", .sessionId = "BSID-2" });
     try ctx.expectSentError(-32001, "Unknown sessionId", .{ .id = 7 });
     try ctx.processMessage(.{ .id = 8, .method = "Target.detachFromTarget", .params = .{ .sessionId = "BSID-2" } });
-    try ctx.expectSentError(-31998, "UnknownSessionId", .{ .id = 8 });
+    try ctx.expectSentError(-32602, "No session with given id", .{ .id = 8 });
 
     try ctx.processMessage(.{ .id = 9, .method = "Target.getBrowserContexts", .sessionId = "BSID-1" });
     try ctx.expectSentResult(.{ .browserContextIds = &.{"BID-9"} }, .{ .id = 9, .session_id = "BSID-1" });
@@ -1318,6 +1318,35 @@ test "cdp.target: detachFromTarget without session" {
         try ctx.expectSentResult(null, .{ .id = 10 });
         try ctx.expectSentCount(1);
     }
+}
+
+// As in Chrome, a sessionId in the params that names no session, or one that
+// detached, gets -32602.
+test "cdp.target: an unknown sessionId in Target params answers -32602" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const message = "{\"id\":1,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"1\"}}";
+
+    // No browser context yet, so no page session either.
+    try ctx.processMessage(.{ .id = 1, .method = "Target.sendMessageToTarget", .params = .{ .sessionId = "SID-9", .message = message } });
+    try ctx.expectSentError(-32602, "No session with given id", .{ .id = 1 });
+
+    _ = try ctx.loadBrowserContext(.{
+        .id = "BID-9",
+        .session_id = "SID-PRIMARY",
+        .target_id = "TID-000000000B".*,
+    });
+    try ctx.processMessage(.{ .id = 2, .method = "Target.detachFromTarget", .params = .{ .sessionId = "SID-9" } });
+    try ctx.expectSentError(-32602, "No session with given id", .{ .id = 2 });
+    try ctx.processMessage(.{ .id = 3, .method = "Target.sendMessageToTarget", .params = .{ .sessionId = "SID-9", .message = message } });
+    try ctx.expectSentError(-32602, "No session with given id", .{ .id = 3 });
+
+    try ctx.processMessage(.{ .id = 4, .method = "Target.detachFromTarget", .params = .{ .sessionId = "SID-PRIMARY" } });
+    try ctx.expectSentResult(null, .{ .id = 4 });
+    try ctx.processMessage(.{ .id = 5, .method = "Target.detachFromTarget", .params = .{ .sessionId = "SID-PRIMARY" } });
+    try ctx.expectSentError(-32602, "No session with given id", .{ .id = 5 });
+    try ctx.processMessage(.{ .id = 6, .method = "Target.sendMessageToTarget", .params = .{ .sessionId = "SID-PRIMARY", .message = message } });
+    try ctx.expectSentError(-32602, "No session with given id", .{ .id = 6 });
 }
 
 test "cdp.target: detachFromTarget without params detaches the target of its session" {
