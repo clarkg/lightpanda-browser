@@ -5679,3 +5679,77 @@ test "server: closing a page ends a sync wait of its worker or of its removed if
         try testing.expectEqual(0, targets.value.object.get("result").?.object.get("targetInfos").?.array.items.len);
     }
 }
+
+// A pauses a parser-blocking script of its page. A teardown of that page that
+// dispatch then refuses, or that closes nothing, doesn't end the wait: one
+// sent on A's session by B, on an unknown session, on B's detached session or
+// on STARTUP. Nor does Page.close on B's browser session, which Chrome
+// refuses with -32601 and leaves the tab open (measured, Chrome 158).
+test "server: a teardown that dispatch refuses doesn't end a sync wait" {
+    const Session = enum { a_page, unknown, b_detached, startup, b_browser };
+    const Case = struct { method: []const u8, session: Session, code: ?i64 };
+    const cases = [_]Case{
+        .{ .method = "Target.closeTarget", .session = .a_page, .code = -32001 },
+        .{ .method = "Target.closeTarget", .session = .unknown, .code = -32001 },
+        .{ .method = "Target.closeTarget", .session = .b_detached, .code = -32001 },
+        .{ .method = "Target.closeTarget", .session = .startup, .code = null },
+        .{ .method = "Target.disposeBrowserContext", .session = .a_page, .code = -32001 },
+        .{ .method = "Page.close", .session = .b_browser, .code = -32601 },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case: {s} on {s}\n", .{ case.method, @tagName(case.session) });
+        var lt = try LoopTest.init();
+        defer lt.deinit();
+        var browser = try lt.postBrowser("");
+        var a = try LoopClient.rejoin(&lt, browser.path());
+        defer a.deinit();
+        var b = try LoopClient.open(&lt, browser.path());
+        defer b.deinit();
+
+        var page = try a.newPage("about:blank");
+        var params_buf: [256]u8 = undefined;
+        var b_page = page;
+        try b.attach(&b_page);
+        (try b.command("Target.detachFromTarget", try std.mem.print(&params_buf, "{{\"sessionId\":\"{s}\"}}", .{b_page.session()}), null)).deinit();
+        const b_browser = try b.command("Target.attachToBrowserTarget", "{}", null);
+        defer b_browser.deinit();
+        const contexts = try b.command("Target.getBrowserContexts", "{}", null);
+        defer contexts.deinit();
+
+        (try a.command("Fetch.enable", "{\"patterns\":[{\"urlPattern\":\"*/sync_script.js\"}]}", page.session())).deinit();
+        _ = try a.sendCommand("Page.navigate", "{\"url\":\"http://127.0.0.1:9582/src/browser/tests/cdp/sync_script.html\"}", page.session());
+        const paused = try a.waitEvent("Fetch.requestPaused");
+        defer paused.deinit();
+
+        const params = if (std.mem.eql(u8, case.method, "Target.closeTarget"))
+            try std.mem.print(&params_buf, "{{\"targetId\":\"{s}\"}}", .{page.target()})
+        else if (std.mem.eql(u8, case.method, "Target.disposeBrowserContext"))
+            try std.mem.print(&params_buf, "{{\"browserContextId\":\"{s}\"}}", .{contexts.value.object.get("result").?.object.get("browserContextIds").?.array.items[0].string})
+        else
+            "{}";
+        const closing = try b.sendCommand(case.method, params, switch (case.session) {
+            .a_page => page.session(),
+            .unknown => "SID-NOPE",
+            .b_detached => b_page.session(),
+            .startup => "STARTUP",
+            .b_browser => jsonString(b_browser.value, &.{ "result", "sessionId" }),
+        });
+        // the loop queues it, and the wait sees it queued
+        lt.runFor(300);
+
+        var continue_buf: [128]u8 = undefined;
+        (try a.command("Fetch.continueRequest", try std.mem.print(&continue_buf, "{{\"requestId\":\"{s}\"}}", .{jsonString(paused.value, &.{ "params", "requestId" })}), page.session())).deinit();
+        const reply = try b.replyTo(closing);
+        defer reply.deinit();
+        const code: ?i64 = if (reply.value.object.get("error")) |err| err.object.get("code").?.integer else null;
+        try testing.expectEqual(case.code, code);
+
+        var buf: [64]u8 = undefined;
+        try testing.expectEqualSlices(u8, "true", try a.evaluate(page.session(), "window.syncScriptRan === true", &buf));
+        const targets = try b.command("Target.getTargets", "{}", null);
+        defer targets.deinit();
+        const infos = targets.value.object.get("result").?.object.get("targetInfos").?.array.items;
+        try testing.expectEqual(1, infos.len);
+        try testing.expectEqualSlices(u8, page.target(), infos[0].object.get("targetId").?.string);
+    }
+}
