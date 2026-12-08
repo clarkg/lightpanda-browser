@@ -4348,7 +4348,8 @@ const LoopClient = struct {
         }
     }
 
-    // The reply to command `id` if it comes within `ms`, else null.
+    // The reply to command `id` if it comes within `ms` and before the socket
+    // ends, else null.
     fn replyWithin(self: *LoopClient, id: i64, ms: u64) !?std.json.Parsed(std.json.Value) {
         const end = lp.datetime.milliTimestamp(.boot) + ms;
         while (true) {
@@ -4372,9 +4373,12 @@ const LoopClient = struct {
             if (try posix.poll(&pfd, 5) == 0) {
                 continue;
             }
-            const n = try posix.read(self.socket, self.reader.readBuf());
+            const n = posix.read(self.socket, self.reader.readBuf()) catch |err| switch (err) {
+                error.ConnectionResetByPeer => return null,
+                else => return err,
+            };
             if (n == 0) {
-                return error.Closed;
+                return null;
             }
             self.reader.len += n;
         }
@@ -5617,6 +5621,57 @@ test "server: a client that stops reading holds the others up once, then is let 
     // The browser closed A's socket: what it holds, then EOF.
     var drain: [64 * 1024]u8 = undefined;
     while (try posix.read(a.socket, &drain) != 0) {}
+}
+
+// The worker's waits on clients' sockets aren't page JS, so the watchdog,
+// whose stall ends the browser for every client, doesn't count them. Two
+// clients stop reading, and B's console message waits on each in turn, for
+// longer in all than the watchdog allows. The browser lives on: B gets its
+// result, waits on the stalled clients once, and is answered at once after.
+test "server: waits on clients that stop reading don't trip the watchdog" {
+    const app = testing.test_app;
+    const saved = app.watchdog;
+    app.watchdog = .init(1_000);
+    try app.watchdog.start();
+    defer {
+        app.watchdog.deinit();
+        app.watchdog = saved;
+    }
+
+    var lt = try LoopTest.init();
+    defer lt.deinit();
+    var browser = try lt.postBrowser("");
+    var b = try LoopClient.rejoin(&lt, browser.path());
+    defer b.deinit();
+    var page = try b.newPage(test_page);
+    try b.waitLoaded(page.session());
+
+    var stalled: [2]LoopClient = undefined;
+    var joined: usize = 0;
+    defer for (stalled[0..joined]) |*c| c.deinit();
+    for (&stalled) |*c| {
+        c.* = try LoopClient.open(&lt, browser.path());
+        joined += 1;
+        const small = std.mem.toBytes(@as(c_int, 64 * 1024));
+        try posix.setsockopt(c.socket, posix.SOL.SOCKET, posix.SO.RCVBUF, &small);
+        var page_c = page;
+        try c.attach(&page_c);
+        (try c.command("Runtime.enable", "{}", page_c.session())).deinit();
+    }
+
+    // From here the two read nothing.
+    const start = lp.datetime.milliTimestamp(.boot);
+    const flood = try b.sendCommand("Runtime.evaluate", "{\"expression\":\"console.log('x'.repeat(8 << 20)); 1\"}", page.session());
+    const flooded = try b.replyWithin(flood, 15_000);
+    try testing.expect(flooded != null);
+    defer flooded.?.deinit();
+    try testing.expectEqual(1, flooded.?.value.object.get("result").?.object.get("result").?.object.get("value").?.integer);
+    // one 5 s wait each
+    try testing.expect(lp.datetime.milliTimestamp(.boot) - start < 12_000);
+
+    const version = try b.replyWithin(try b.sendCommand("Browser.getVersion", "{}", null), 1_000);
+    try testing.expect(version != null);
+    version.?.deinit();
 }
 
 // A client that the browser let go, because a send to it failed, has its
