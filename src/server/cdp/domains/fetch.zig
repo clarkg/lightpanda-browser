@@ -2141,6 +2141,57 @@ test "cdp.Fetch: a session that detaches hands its paused request to the next se
     try testing.expectEqual(0, bc.cdp.browser.http_client.intercepted);
 }
 
+// The messages sent on `session_id` from the `from`-th one on, one line each:
+// the method, or "reply" with the id.
+fn sentOnSince(ctx: *testing.TestContext, session_id: []const u8, from: usize) ![]const u8 {
+    try ctx.read();
+    var out: std.ArrayList(u8) = .empty;
+    for (ctx.received.items[from..]) |message| {
+        const session = message.object.get("sessionId") orelse continue;
+        if (!std.mem.eql(u8, session.string, session_id)) continue;
+        if (message.object.get("method")) |method| {
+            try out.print(testing.arena_allocator, "{s}\n", .{method.string});
+        } else {
+            try out.print(testing.arena_allocator, "reply {d}\n", .{message.object.get("id").?.integer});
+        }
+    }
+    return out.items;
+}
+
+// Chrome: a session that detaches while a redirect is paused at it gets
+// nothing more, while the request goes on for the sessions left.
+test "cdp.Fetch: a session that detaches while a redirect is paused at it gets no event of the redirected request" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try twoSessions(&ctx);
+    try sendOn(&ctx, 1, "SID-A", "Network.enable", no_params);
+    try sendOn(&ctx, 2, "SID-B", "Network.enable", no_params);
+    try sendOn(&ctx, 3, "SID-B", "Fetch.enable", .{ .patterns = .{.{ .urlPattern = "*/xhr/redirect", .requestStage = "Response" }} });
+
+    var probe: ResponseStageProbe = .{};
+    defer probe.deinit();
+    try startUntilPausedOrSettled(&probe, bc, "http://127.0.0.1:9582/xhr/redirect");
+    try expectFetchEvents(&ctx,
+        \\SID-B requestPaused INT-0000000001 302
+        \\
+    );
+
+    try ctx.read();
+    const detach_sent = ctx.received.items.len;
+    try ctx.processMessage(.{ .id = 4, .method = "Target.detachFromTarget", .params = .{ .sessionId = "SID-B" } });
+    try std.testing.expectEqualStrings("ok", try replyOutcome(&ctx, 4));
+    try probe.tickUntilSettled(bc);
+    try testing.expect(probe.done);
+
+    try std.testing.expectEqualStrings("", try sentOnSince(&ctx, "SID-B", detach_sent));
+    try std.testing.expectEqualStrings(
+        \\Network.requestWillBeSent
+        \\Network.responseReceived
+        \\Network.loadingFinished
+        \\
+    , try sentOnSince(&ctx, "SID-A", detach_sent));
+}
+
 test "cdp.Fetch: enabling Fetch again keeps a session's place, and it never sees a request twice" {
     var ctx = try testing.context();
     defer ctx.deinit();
