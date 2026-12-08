@@ -6350,3 +6350,50 @@ test "server: a pageless browser after closing its last page does not trip the w
         try testing.expectEqual(false, poller.closed.load(.acquire));
     }
 }
+
+// A browser with no page is still watched. A client that sends a page's
+// creation and a script for it in one batch has the script run in the drain
+// that creates the page, before the worker's loop ticks it. An endless one is
+// ended as on any other page, on a browser that never had a page and on one
+// whose last page closed.
+test "server: a script sent with its page's creation to a pageless browser still trips the watchdog" {
+    const Start = enum { fresh, after_close };
+    for ([_]Start{ .fresh, .after_close }) |start| {
+        errdefer std.debug.print("start: {s}\n", .{@tagName(start)});
+        const app = testing.test_app;
+        const saved = app.watchdog;
+        app.watchdog = .init(1_000);
+        try app.watchdog.start();
+        defer {
+            app.watchdog.deinit();
+            app.watchdog = saved;
+        }
+
+        var lt = try LoopTest.init();
+        defer lt.deinit();
+        var browser = try lt.postBrowser("");
+        var a = try LoopClient.rejoin(&lt, browser.path());
+        defer a.deinit();
+
+        // Each browser numbers its sessions from 1.
+        var session_id: []const u8 = "SID-1";
+        if (start == .after_close) {
+            const page = try a.newPage("about:blank");
+            var params_buf: [128]u8 = undefined;
+            (try a.command("Target.closeTarget", try std.mem.print(&params_buf, "{{\"targetId\":\"{s}\"}}", .{page.target()}), null)).deinit();
+            // until the worker's loop is past its wait on the closed page
+            lt.runFor(1_100);
+            session_id = "SID-2";
+        }
+
+        // One batch: no loop turn until all three are sent.
+        _ = try a.sendCommand("Target.setAutoAttach", "{\"autoAttach\":true,\"waitForDebuggerOnStart\":false,\"flatten\":true}", null);
+        _ = try a.sendCommand("Target.createTarget", "{\"url\":\"about:blank\"}", null);
+        _ = try a.sendCommand("Runtime.evaluate", "{\"expression\":\"for (;;) {}\"}", session_id);
+
+        // The watchdog ends the script, and with it the browser, which hangs up.
+        const end = lp.datetime.milliTimestamp(.boot) + 5_000;
+        while (try a.textBefore(end)) |_| {}
+        try testing.expect(lp.datetime.milliTimestamp(.boot) < end);
+    }
+}
