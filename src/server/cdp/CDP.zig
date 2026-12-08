@@ -944,6 +944,17 @@ pub const BrowserContext = struct {
         return attached;
     }
 
+    /// The oldest live session on `target`. A command with no session of
+    /// its own uses it.
+    pub fn defaultSession(self: *const BrowserContext, target: *const Target) ?*AttachedSession {
+        for (self.attached_sessions.values()) |attached| {
+            if (attached.target == target) {
+                return attached;
+            }
+        }
+        return null;
+    }
+
     /// Ends the session in two phases. This is phase 1, which frees nothing,
     /// so it is safe inside a sync wait and under the command or JS that may
     /// still use the session: the requests paused at it move on, no lookup
@@ -957,11 +968,6 @@ pub const BrowserContext = struct {
         // the requests paused at it move on to the next one.
         target.fetchDisable(attached);
         _ = self.attached_sessions.orderedRemove(session_id);
-        if (target.session_id) |primary| {
-            if (std.mem.eql(u8, primary, session_id)) {
-                target.session_id = null;
-            }
-        }
         _ = self.dropDownloadBehavior(attached);
         attached.state = .detached;
         self.detached.prepend(&attached.reap_node);
@@ -1083,7 +1089,6 @@ pub const BrowserContext = struct {
             self.destroySession(attached);
         }
         self.freeDetached(target);
-        target.session_id = null;
     }
 
     pub fn detachAllSessions(self: *BrowserContext) void {
@@ -1092,9 +1097,6 @@ pub const BrowserContext = struct {
         }
         self.attached_sessions.clearRetainingCapacity();
         self.freeDetached(null);
-        for (self.targets.items) |target| {
-            target.session_id = null;
-        }
     }
 
     // Like Chrome, the download behavior goes away with the session that
@@ -1367,12 +1369,13 @@ pub const Command = struct {
     }
 
     // The page session the command was sent through, else its target's
-    // first session. Null without a page target or session.
+    // oldest session. Null without a page target or session.
     pub fn attachedSession(self: *const Command) ?*BrowserContext.AttachedSession {
         const bc = self.browser_context orelse return null;
-        const t = self.target() catch return null;
-        const session_id = self.routing_session_id orelse t.session_id orelse return null;
-        return bc.attached_sessions.get(session_id);
+        if (self.routing_session_id) |session_id| {
+            return bc.attached_sessions.get(session_id);
+        }
+        return bc.defaultSession(self.target() catch return null);
     }
 
     pub fn createBrowserContext(self: *Command) !*BrowserContext {

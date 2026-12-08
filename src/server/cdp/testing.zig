@@ -104,13 +104,12 @@ pub const TestContext = struct {
         }
 
         if (opts.session_id) |sid| {
-            _ = try target.attachPrimarySession(sid);
+            _ = try bc.attachSession(target, sid, null);
+        } else if (opts.url != null) {
+            _ = try bc.attachSession(target, "SID-X", null);
         }
 
         if (opts.url) |url| {
-            if (target.session_id == null) {
-                _ = try target.attachPrimarySession("SID-X");
-            }
             if (target.target_id == null) {
                 target.target_id = "TID-000000000Z".*;
             }
@@ -384,6 +383,11 @@ pub fn context() !TestContext {
 // The oldest target of `bc`.
 pub fn firstTarget(bc: *const CDP.BrowserContext) !*CDP.Target {
     return if (bc.targets.items.len > 0) bc.targets.items[0] else error.TargetNotLoaded;
+}
+
+// The id of the oldest session on `target`, which commands with no session use.
+pub fn defaultSessionId(target: *const CDP.Target) []const u8 {
+    return target.bc.defaultSession(target).?.id;
 }
 
 pub fn waitForPage(bc: *CDP.BrowserContext) !void {

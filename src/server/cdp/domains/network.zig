@@ -2157,7 +2157,7 @@ test "cdp.Network: worker requests emit network events" {
     _ = try cdp.createBrowserContext();
     var bc = &cdp.browser_context.?;
     bc.id = "BID-NW";
-    _ = try (try bc.createTarget()).attachPrimarySession("SID-NW");
+    _ = try bc.attachSession(try bc.createTarget(), "SID-NW", null);
     (try testing.firstTarget(bc)).target_id = "TID-NW-0000000".*;
 
     try ctx.processMessage(.{ .id = 1, .method = "Network.enable" });
@@ -2267,7 +2267,7 @@ test "cdp.Network: a session that never enabled Network gets no events" {
 fn navigateForNetwork(ctx: *testing.TestContext, target: *CDP.Target, msg_id: usize, comptime query: []const u8) !usize {
     var from: usize = 0;
     while (try ctx.getSentMessage(from)) |_| : (from += 1) {}
-    try ctx.processMessage(.{ .id = msg_id, .method = "Page.navigate", .sessionId = target.session_id.?, .params = .{
+    try ctx.processMessage(.{ .id = msg_id, .method = "Page.navigate", .sessionId = testing.defaultSessionId(target), .params = .{
         .url = "http://127.0.0.1:9582/src/browser/tests/cdp/dom1.html" ++ query,
     } });
     var runner = target.session.runner(.{});

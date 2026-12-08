@@ -296,7 +296,7 @@ test "cdp.runtime: inspector responses go to the session that sent the command" 
     try ctx.processMessage(.{ .id = 62, .method = "Runtime.evaluate", .sessionId = "SID-AUX", .params = .{ .expression = "Promise.resolve('late')", .awaitPromise = true, .returnByValue = true } });
     try ctx.expectSentResult(.{ .result = .{ .type = "string", .value = "late" } }, .{ .id = 62, .session_id = "SID-AUX" });
 
-    // A command with no sessionId is answered on the primary session.
+    // A command with no sessionId is answered on the oldest session.
     try ctx.processMessage(.{ .id = 63, .method = "Runtime.evaluate", .params = .{ .expression = "3 + 3", .returnByValue = true } });
     try ctx.expectSentResult(.{ .result = .{ .type = "number", .value = 6, .description = "6" } }, .{ .id = 63, .session_id = "SID-PRIMARY" });
 }
@@ -436,7 +436,7 @@ test "cdp.runtime: executionContextsCleared goes to each session that enabled Ru
     try ctx.processMessage(.{ .id = 2, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
     const bc = &ctx.cdp().browser_context.?;
     const target = try testing.firstTarget(bc);
-    const primary = try testing.arena_allocator.dupe(u8, target.session_id.?);
+    const primary = try testing.arena_allocator.dupe(u8, testing.defaultSessionId(target));
     _ = try bc.attachSession(target, "SID-AUX", null);
 
     // Only the second session enables Runtime. The first navigation of a
@@ -497,7 +497,7 @@ fn stringProperty(ctx: *testing.TestContext, msg_id: usize, session_id: []const 
 
 // Navigates the target to cdp/dom1.html plus `query` from its first session.
 fn navigate(ctx: *testing.TestContext, target: *CDP.Target, msg_id: usize, comptime query: []const u8) !void {
-    try ctx.processMessage(.{ .id = msg_id, .method = "Page.navigate", .sessionId = target.session_id.?, .params = .{
+    try ctx.processMessage(.{ .id = msg_id, .method = "Page.navigate", .sessionId = testing.defaultSessionId(target), .params = .{
         .url = "http://127.0.0.1:9582/src/browser/tests/cdp/dom1.html" ++ query,
     } });
     var runner = target.session.runner(.{});

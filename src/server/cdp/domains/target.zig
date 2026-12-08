@@ -285,20 +285,6 @@ fn attachToTarget(cmd: *CDP.Command) !void {
     const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
     const target = try resolveTarget(bc, params.targetId);
 
-    // The first attach becomes the page's primary session, which all
-    // Page/Network/... events are emitted to. Later attaches — e.g.
-    // Playwright's browserContext.newCDPSession(page), sent through its
-    // browser session while the page session is live — get a distinct
-    // auxiliary session so they don't collide with the primary one.
-    if (target.session_id == null) {
-        const attached = try target.attachPrimarySession(cmd.cdp.session_id_gen.next());
-        try cmd.sendEvent("Target.attachedToTarget", AttachToTarget{
-            .sessionId = attached.id,
-            .targetInfo = targetInfo(target).?,
-        }, .{});
-        return cmd.sendResult(.{ .sessionId = attached.id }, .{});
-    }
-
     // attachedToTarget is sent to the parent session. Use the message's own
     // sessionId, not cmd.routing_session_id: a message wrapped by
     // Target.sendMessageToTarget has none, so the event is sent with no
@@ -456,7 +442,7 @@ fn detachFromTarget(cmd: *CDP.Command) !void {
         return cmd.sendResult(null, .{});
     };
 
-    // Without a sessionId, detach the target's primary session (if any).
+    // Without a sessionId, detach the target's oldest session (if any).
     // Without a targetId either, the target is the command's: the one of
     // the session it was sent through, else the first one.
     const requested_session_id: ?[]const u8 = blk: {
@@ -465,13 +451,12 @@ fn detachFromTarget(cmd: *CDP.Command) !void {
             break :blk session_id;
         }
 
-        if (params.targetId) |target_id| {
-            const target = try resolveTarget(bc, target_id);
-            break :blk target.session_id;
-        }
-
-        const target = cmd.target() catch break :blk null;
-        break :blk target.session_id;
+        const target = if (params.targetId) |target_id|
+            try resolveTarget(bc, target_id)
+        else
+            cmd.target() catch break :blk null;
+        const oldest = bc.defaultSession(target) orelse break :blk null;
+        break :blk oldest.id;
     };
 
     if (requested_session_id) |requested| {
@@ -629,9 +614,6 @@ fn commandScope(cmd: *const CDP.Command) ?CDP.ScopeRef {
 fn autoAttach(cdp: *CDP, bc: *CDP.BrowserContext, target: *CDP.Target, scope_id: ?[]const u8, wait: bool) !void {
     const attached = try bc.attachSession(target, cdp.session_id_gen.next(), scope_id);
     attached.auto_attached = true;
-    if (target.session_id == null) {
-        target.session_id = attached.id;
-    }
     if (wait) {
         try target.addDebuggerWait(attached);
     }
@@ -742,7 +724,7 @@ test "cdp.target: disposeBrowserContext detaches target sessions" {
     const target = try testing.firstTarget(bc);
     const target_id = target.target_id.?;
     const context_id = try testing.arena_allocator.dupe(u8, bc.id);
-    const primary_id = try testing.arena_allocator.dupe(u8, target.session_id.?);
+    const primary_id = try testing.arena_allocator.dupe(u8, testing.defaultSessionId(target));
     try ctx.processMessage(.{ .id = 3, .method = "Target.attachToBrowserTarget" });
     try ctx.processMessage(.{
         .id = 4,
@@ -779,7 +761,7 @@ test "cdp.target: disposeBrowserContext detaches target sessions" {
     try ctx.processMessage(.{ .id = 6, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
     const new_target = try testing.firstTarget(&ctx.cdp().browser_context.?);
     try testing.expect(!std.mem.eql(u8, &target_id, &new_target.target_id.?));
-    try testing.expect(!std.mem.eql(u8, primary_id, new_target.session_id.?));
+    try testing.expect(!std.mem.eql(u8, primary_id, testing.defaultSessionId(new_target)));
 }
 
 test "cdp.target: disposeBrowserContext destroys an unattached target" {
@@ -888,7 +870,7 @@ test "cdp.target: createTarget" {
         const bc = &ctx.cdp().browser_context.?;
         const target = try testing.firstTarget(bc);
         try ctx.expectSentEvent("Target.targetCreated", .{ .targetInfo = .{ .url = "about:blank", .title = "", .attached = false, .type = "page", .canAccessOpener = false, .browserContextId = bc.id, .targetId = target.target_id.? } }, .{});
-        try ctx.expectSentEvent("Target.attachedToTarget", .{ .sessionId = target.session_id.?, .targetInfo = .{ .url = "about:blank", .title = "", .attached = true, .type = "page", .canAccessOpener = false, .browserContextId = bc.id, .targetId = target.target_id.? } }, .{});
+        try ctx.expectSentEvent("Target.attachedToTarget", .{ .sessionId = testing.defaultSessionId(target), .targetInfo = .{ .url = "about:blank", .title = "", .attached = true, .type = "page", .canAccessOpener = false, .browserContextId = bc.id, .targetId = target.target_id.? } }, .{});
     }
 
     var ctx = try testing.context();
@@ -921,7 +903,7 @@ test "cdp.target: history.state on freshly created blank target doesn't crash" {
     try ctx.processMessage(.{ .id = 40, .method = "Target.setAutoAttach", .params = .{ .autoAttach = true, .waitForDebuggerOnStart = false } });
     try ctx.processMessage(.{ .id = 41, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
     const bc = &ctx.cdp().browser_context.?;
-    const session_id = (try testing.firstTarget(bc)).session_id.?;
+    const session_id = testing.defaultSessionId(try testing.firstTarget(bc));
 
     try ctx.processMessage(.{ .id = 42, .method = "Runtime.enable", .sessionId = session_id });
     try ctx.processMessage(.{ .id = 43, .method = "Runtime.evaluate", .sessionId = session_id, .params = .{
@@ -937,7 +919,7 @@ test "cdp.target: navigation.currentEntry on freshly created blank target doesn'
     try ctx.processMessage(.{ .id = 40, .method = "Target.setAutoAttach", .params = .{ .autoAttach = true, .waitForDebuggerOnStart = false } });
     try ctx.processMessage(.{ .id = 41, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
     const bc = &ctx.cdp().browser_context.?;
-    const session_id = (try testing.firstTarget(bc)).session_id.?;
+    const session_id = testing.defaultSessionId(try testing.firstTarget(bc));
 
     try ctx.processMessage(.{ .id = 42, .method = "Runtime.enable", .sessionId = session_id });
     try ctx.processMessage(.{ .id = 43, .method = "Runtime.evaluate", .sessionId = session_id, .params = .{
@@ -1089,9 +1071,9 @@ test "cdp.target: attachToTarget" {
     }
 
     {
-        // the first attach becomes the primary session
+        // the first attach is the target's oldest session
         try ctx.processMessage(.{ .id = 11, .method = "Target.attachToTarget", .params = .{ .targetId = "TID-000000000B" } });
-        const session_id = target.session_id.?;
+        const session_id = testing.defaultSessionId(target);
         try ctx.expectSentResult(.{ .sessionId = session_id }, .{ .id = 11 });
         try ctx.expectSentEvent("Target.attachedToTarget", .{ .sessionId = session_id, .targetInfo = .{ .url = "about:blank", .title = "", .attached = true, .type = "page", .canAccessOpener = false, .browserContextId = "BID-9", .targetId = target.target_id.? } }, .{});
         try testing.expectEqual(1, bc.attached_sessions.count());
@@ -1119,7 +1101,7 @@ test "cdp.target: auxiliary session is unique and routed through its parent" {
     // the primary is attached first, the auxiliary session after it
     try testing.expectEqual(2, bc.attached_sessions.count());
     const session_id = bc.attached_sessions.keys()[1];
-    try testing.expect(!std.mem.eql(u8, session_id, (try testing.firstTarget(bc)).session_id.?));
+    try testing.expect(!std.mem.eql(u8, session_id, testing.defaultSessionId(try testing.firstTarget(bc))));
     try ctx.expectSentEvent("Target.attachedToTarget", .{
         .sessionId = session_id,
         .targetInfo = .{
@@ -1200,7 +1182,7 @@ test "cdp.target: issue#474: attach to just created target" {
         try ctx.expectSentResult(.{ .targetId = target.target_id.? }, .{ .id = 10 });
 
         try ctx.processMessage(.{ .id = 11, .method = "Target.attachToTarget", .params = .{ .targetId = target.target_id.? } });
-        const session_id = target.session_id.?;
+        const session_id = testing.defaultSessionId(target);
         try ctx.expectSentResult(.{ .sessionId = session_id }, .{ .id = 11 });
     }
 }
@@ -1212,17 +1194,17 @@ test "cdp.target: detachFromTarget" {
     try ctx.processMessage(.{ .id = 10, .method = "Target.createTarget", .params = .{ .browserContextId = "BID-9" } });
     const target = try testing.firstTarget(bc);
     try ctx.processMessage(.{ .id = 11, .method = "Target.attachToTarget", .params = .{ .targetId = target.target_id.? } });
-    const session_id = target.session_id.?;
+    const session_id = testing.defaultSessionId(target);
 
     try ctx.processMessage(.{ .id = 12, .method = "Target.detachFromTarget", .params = .{ .sessionId = session_id } });
 
     try ctx.expectSentEvent("Target.detachedFromTarget", .{ .sessionId = session_id }, .{});
-    try testing.expectEqual(null, target.session_id);
+    try testing.expectEqual(null, target.bc.defaultSession(target));
     try ctx.expectSentResult(null, .{ .id = 12 });
 
     try ctx.processMessage(.{ .id = 13, .method = "Target.attachToTarget", .params = .{ .targetId = target.target_id.? } });
-    try testing.expect(!std.mem.eql(u8, session_id, target.session_id.?));
-    try ctx.expectSentResult(.{ .sessionId = target.session_id.? }, .{ .id = 13 });
+    try testing.expect(!std.mem.eql(u8, session_id, testing.defaultSessionId(target)));
+    try ctx.expectSentResult(.{ .sessionId = testing.defaultSessionId(target) }, .{ .id = 13 });
 }
 
 test "cdp.target: detachFromTarget auxiliary session" {
@@ -1238,12 +1220,12 @@ test "cdp.target: detachFromTarget auxiliary session" {
     try testing.expectEqual(2, bc.attached_sessions.count());
     const session_id = bc.attached_sessions.keys()[1];
     const target = try testing.firstTarget(bc);
-    try testing.expect(!std.mem.eql(u8, session_id, target.session_id.?));
+    try testing.expect(!std.mem.eql(u8, session_id, testing.defaultSessionId(target)));
 
     try ctx.processMessage(.{ .id = 11, .method = "Target.detachFromTarget", .params = .{ .sessionId = session_id } });
     try ctx.expectSentEvent("Target.detachedFromTarget", .{ .sessionId = session_id }, .{});
     try testing.expectEqual(1, bc.attached_sessions.count());
-    try testing.expectEqual(true, target.session_id != null);
+    try testing.expect(target.bc.defaultSession(target) != null);
     try ctx.expectSentResult(null, .{ .id = 11 });
 }
 
@@ -1356,13 +1338,13 @@ test "cdp.target: detachFromTarget without params detaches the target of its ses
     const targets = try createTargets(&ctx, 2);
     const a = targets[0];
     const b = targets[1];
-    const a_session_id = a.session_id.?;
-    const b_session_id = b.session_id.?;
+    const a_session_id = testing.defaultSessionId(a);
+    const b_session_id = testing.defaultSessionId(b);
 
     try ctx.processMessage(.{ .id = 2, .method = "Target.detachFromTarget", .sessionId = b_session_id });
     try ctx.expectSentEvent("Target.detachedFromTarget", .{ .sessionId = b_session_id }, .{});
-    try testing.expectEqual(null, b.session_id);
-    try testing.expectEqual(a_session_id, a.session_id.?);
+    try testing.expectEqual(null, b.bc.defaultSession(b));
+    try testing.expectEqual(a_session_id, testing.defaultSessionId(a));
 }
 
 test "cdp.target: setAutoAttach false sends detachedFromTarget" {
@@ -1372,12 +1354,12 @@ test "cdp.target: setAutoAttach false sends detachedFromTarget" {
     try ctx.processMessage(.{ .id = 10, .method = "Target.setAutoAttach", .params = .{ .autoAttach = true, .waitForDebuggerOnStart = false } });
     try ctx.processMessage(.{ .id = 11, .method = "Target.createTarget", .params = .{ .browserContextId = "BID-9" } });
     const target = try testing.firstTarget(bc);
-    const session_id = target.session_id.?;
+    const session_id = testing.defaultSessionId(target);
 
     try ctx.processMessage(.{ .id = 12, .method = "Target.setAutoAttach", .params = .{ .autoAttach = false, .waitForDebuggerOnStart = false } });
 
     try ctx.expectSentEvent("Target.detachedFromTarget", .{ .sessionId = session_id }, .{});
-    try testing.expectEqual(null, target.session_id);
+    try testing.expectEqual(null, target.bc.defaultSession(target));
     try ctx.expectSentResult(null, .{ .id = 12 });
 }
 
@@ -1488,7 +1470,7 @@ fn createTargets(ctx: *testing.TestContext, count: usize) ![]*CDP.Target {
 }
 
 fn navigateTarget(ctx: *testing.TestContext, target: *CDP.Target, msg_id: usize, comptime path: []const u8) !void {
-    try ctx.processMessage(.{ .id = msg_id, .method = "Page.navigate", .sessionId = target.session_id.?, .params = .{
+    try ctx.processMessage(.{ .id = msg_id, .method = "Page.navigate", .sessionId = testing.defaultSessionId(target), .params = .{
         .url = "http://127.0.0.1:9582/src/browser/tests/" ++ path,
     } });
     var runner = target.session.runner(.{});
@@ -1561,7 +1543,7 @@ fn startupNavigation(wait: bool, via: enum { navigate, location }, evaluate_befo
     try ctx.processMessage(.{ .id = 1, .method = "Target.setAutoAttach", .params = .{ .autoAttach = true, .waitForDebuggerOnStart = wait } });
     try ctx.processMessage(.{ .id = 2, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
     const target = try testing.firstTarget(&ctx.cdp().browser_context.?);
-    const sid = target.session_id.?;
+    const sid = testing.defaultSessionId(target);
     const frame_id = target.frame_id.?;
 
     try ctx.processMessage(.{ .id = 3, .method = "Network.enable", .sessionId = sid });
@@ -1619,13 +1601,13 @@ test "cdp.target: startup wait resumes one target twice and closes another queue
     try ctx.processMessage(.{ .id = 19, .method = "Target.setDiscoverTargets", .params = .{ .discover = true } });
     try ctx.processMessage(.{ .id = 20, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
     const b = ctx.cdp().browser_context.?.targets.items[1];
-    try ctx.processMessage(.{ .id = 21, .method = "Network.enable", .sessionId = b.session_id.? });
-    try ctx.processMessage(.{ .id = 22, .method = "Page.navigate", .sessionId = a.session_id.?, .params = .{ .url = startup_url ++ "?a" } });
-    try ctx.processMessage(.{ .id = 23, .method = "Page.navigate", .sessionId = b.session_id.?, .params = .{ .url = startup_url ++ "?b" } });
+    try ctx.processMessage(.{ .id = 21, .method = "Network.enable", .sessionId = testing.defaultSessionId(b) });
+    try ctx.processMessage(.{ .id = 22, .method = "Page.navigate", .sessionId = testing.defaultSessionId(a), .params = .{ .url = startup_url ++ "?a" } });
+    try ctx.processMessage(.{ .id = 23, .method = "Page.navigate", .sessionId = testing.defaultSessionId(b), .params = .{ .url = startup_url ++ "?b" } });
     try ctx.processMessage(.{ .id = 30, .method = "Runtime.runIfWaitingForDebugger" });
     try ctx.expectSentResult(null, .{ .id = 30 });
-    try ctx.processMessage(.{ .id = 24, .method = "Runtime.runIfWaitingForDebugger", .sessionId = b.session_id.? });
-    try ctx.processMessage(.{ .id = 25, .method = "Runtime.runIfWaitingForDebugger", .sessionId = b.session_id.? });
+    try ctx.processMessage(.{ .id = 24, .method = "Runtime.runIfWaitingForDebugger", .sessionId = testing.defaultSessionId(b) });
+    try ctx.processMessage(.{ .id = 25, .method = "Runtime.runIfWaitingForDebugger", .sessionId = testing.defaultSessionId(b) });
     var runner = b.session.runner(.{});
     try runner.waitForFrame(b.frame_id.?, 2000, .{ .until = .done });
     try testing.expect((try sentResult(&ctx, 22)) == null);
@@ -1642,7 +1624,7 @@ test "cdp.target: startup wait resumes one target twice and closes another queue
     try ctx.expectSentError(-31998, "UnknownTargetId", .{ .id = 28 });
     try testing.expectEqual(1, (try sentEvents(&ctx, "Target.targetDestroyed")).len);
     try ctx.expectSentEvent("Target.targetDestroyed", .{ .targetId = &closed_id }, .{});
-    try ctx.processMessage(.{ .id = 27, .method = "Runtime.evaluate", .sessionId = b.session_id.?, .params = .{ .expression = "globalThis.startupRuns" } });
+    try ctx.processMessage(.{ .id = 27, .method = "Runtime.evaluate", .sessionId = testing.defaultSessionId(b), .params = .{ .expression = "globalThis.startupRuns" } });
     try ctx.expectSentResult(.{ .result = .{ .type = "number", .value = 1 } }, .{ .id = 27 });
 }
 
@@ -1650,7 +1632,7 @@ test "cdp.target: startup wait replaces navigation and keeps its command session
     var ctx = try testing.context();
     defer ctx.deinit();
     const target = try createWaitingTarget(&ctx);
-    const primary = target.session_id.?;
+    const primary = testing.defaultSessionId(target);
     try ctx.processMessage(.{ .id = 20, .method = "Target.attachToTarget", .params = .{ .targetId = &target.target_id.? } });
     const aux = (try sentResult(&ctx, 20)).?.object.get("sessionId").?.string;
     try ctx.processMessage(.{ .id = 21, .method = "Page.navigate", .sessionId = primary, .params = .{ .url = startup_url ++ "?old" } });
@@ -1680,7 +1662,7 @@ test "cdp.target: startup wait keeps an auxiliary command after primary detach" 
     var ctx = try testing.context();
     defer ctx.deinit();
     const target = try createWaitingTarget(&ctx);
-    const primary = target.session_id.?;
+    const primary = testing.defaultSessionId(target);
     try ctx.processMessage(.{ .id = 20, .method = "Target.attachToTarget", .params = .{ .targetId = &target.target_id.? } });
     const aux = (try sentResult(&ctx, 20)).?.object.get("sessionId").?.string;
     try ctx.processMessage(.{ .id = 26, .method = "Page.enable", .sessionId = aux });
@@ -1701,13 +1683,13 @@ test "cdp.target: startup wait replaces queued page navigation" {
     var ctx = try testing.context();
     defer ctx.deinit();
     const target = try createWaitingTarget(&ctx);
-    try ctx.processMessage(.{ .id = 20, .method = "Runtime.evaluate", .sessionId = target.session_id.?, .params = .{
+    try ctx.processMessage(.{ .id = 20, .method = "Runtime.evaluate", .sessionId = testing.defaultSessionId(target), .params = .{
         .expression = "location.assign('" ++ startup_url ++ "?old'); location.assign('" ++ startup_url ++ "?new')",
     } });
     var runner = target.session.runner(.{});
     _ = try runner.tickForFrame(target.frame_id.?, 20, .{ .until = .done });
     try testing.expectEqual(0, (try sentEvents(&ctx, "Network.requestWillBeSent")).len);
-    try ctx.processMessage(.{ .id = 21, .method = "Runtime.runIfWaitingForDebugger", .sessionId = target.session_id.? });
+    try ctx.processMessage(.{ .id = 21, .method = "Runtime.runIfWaitingForDebugger", .sessionId = testing.defaultSessionId(target) });
     try runner.waitForFrame(target.frame_id.?, 2000, .{ .until = .done });
     try std.testing.expectEqualStrings(startup_url ++ "?new", target.mainFrame().?.url);
     try testing.expectEqual(1, (try sentEvents(&ctx, "Network.requestWillBeSent")).len);
@@ -1717,7 +1699,7 @@ test "cdp.target: startup wait mode changes apply only to future targets" {
     var ctx = try testing.context();
     defer ctx.deinit();
     const waiting = try createWaitingTarget(&ctx);
-    try ctx.processMessage(.{ .id = 20, .method = "Page.navigate", .sessionId = waiting.session_id.?, .params = .{ .url = startup_url } });
+    try ctx.processMessage(.{ .id = 20, .method = "Page.navigate", .sessionId = testing.defaultSessionId(waiting), .params = .{ .url = startup_url } });
     try ctx.processMessage(.{ .id = 21, .method = "Target.setAutoAttach", .params = .{ .autoAttach = true, .waitForDebuggerOnStart = false } });
     try ctx.processMessage(.{ .id = 22, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
     const running = ctx.cdp().browser_context.?.targets.items[1];
@@ -1726,7 +1708,7 @@ test "cdp.target: startup wait mode changes apply only to future targets" {
     try testing.expect((try sentResult(&ctx, 20)) == null);
     try testing.expect((try sentResult(&ctx, 24)) != null);
     try std.testing.expectEqualStrings("about:blank", waiting.mainFrame().?.url);
-    try ctx.processMessage(.{ .id = 25, .method = "Runtime.runIfWaitingForDebugger", .sessionId = waiting.session_id.? });
+    try ctx.processMessage(.{ .id = 25, .method = "Runtime.runIfWaitingForDebugger", .sessionId = testing.defaultSessionId(waiting) });
     var runner = waiting.session.runner(.{});
     try runner.waitForFrame(waiting.frame_id.?, 2000, .{ .until = .done });
     try testing.expect((try sentResult(&ctx, 20)) != null);
@@ -1736,7 +1718,7 @@ test "cdp.target: startup wait disabling auto attach releases detached navigatio
     var ctx = try testing.context();
     defer ctx.deinit();
     const target = try createWaitingTarget(&ctx);
-    const sid = target.session_id.?;
+    const sid = testing.defaultSessionId(target);
     try ctx.processMessage(.{ .id = 20, .method = "Page.navigate", .sessionId = sid, .params = .{ .url = startup_url } });
     try ctx.processMessage(.{ .id = 21, .method = "Target.detachFromTarget", .params = .{ .sessionId = sid } });
     var runner = target.session.runner(.{});
@@ -1747,7 +1729,7 @@ test "cdp.target: startup wait disabling auto attach releases detached navigatio
     try std.testing.expectEqualStrings(startup_url, target.mainFrame().?.url);
     try testing.expect((try sentResult(&ctx, 20)) == null);
     try ctx.processMessage(.{ .id = 23, .method = "Target.attachToTarget", .params = .{ .targetId = &target.target_id.? } });
-    try ctx.processMessage(.{ .id = 24, .method = "Runtime.evaluate", .sessionId = target.session_id.?, .params = .{ .expression = "globalThis.startupRuns" } });
+    try ctx.processMessage(.{ .id = 24, .method = "Runtime.evaluate", .sessionId = testing.defaultSessionId(target), .params = .{ .expression = "globalThis.startupRuns" } });
     try ctx.expectSentResult(.{ .result = .{ .type = "number", .value = 1 } }, .{ .id = 24 });
 }
 
@@ -1760,7 +1742,7 @@ test "cdp.target: startup wait does not defer an initially nonblank target" {
     var runner = target.session.runner(.{});
     try runner.waitForFrame(target.frame_id.?, 2000, .{ .until = .done });
     try std.testing.expectEqualStrings(startup_url, target.mainFrame().?.url);
-    try ctx.processMessage(.{ .id = 21, .method = "Runtime.evaluate", .sessionId = target.session_id.?, .params = .{ .expression = "globalThis.startupRuns" } });
+    try ctx.processMessage(.{ .id = 21, .method = "Runtime.evaluate", .sessionId = testing.defaultSessionId(target), .params = .{ .expression = "globalThis.startupRuns" } });
     try ctx.expectSentResult(.{ .result = .{ .type = "number", .value = 1 } }, .{ .id = 21 });
 }
 
@@ -1771,7 +1753,7 @@ fn createWaitingTarget(ctx: *testing.TestContext) !*CDP.Target {
     try ctx.processMessage(.{ .id = 1, .method = "Target.setAutoAttach", .params = .{ .autoAttach = true, .waitForDebuggerOnStart = true } });
     try ctx.processMessage(.{ .id = 2, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
     const target = try testing.firstTarget(&ctx.cdp().browser_context.?);
-    try ctx.processMessage(.{ .id = 3, .method = "Network.enable", .sessionId = target.session_id.? });
+    try ctx.processMessage(.{ .id = 3, .method = "Network.enable", .sessionId = testing.defaultSessionId(target) });
     return target;
 }
 
@@ -2243,7 +2225,7 @@ test "cdp.target: several targets in one browser context" {
     const a = targets[0];
     const b = targets[1];
     try testing.expect(!std.mem.eql(u8, &a.target_id.?, &b.target_id.?));
-    try testing.expect(!std.mem.eql(u8, a.session_id.?, b.session_id.?));
+    try testing.expect(!std.mem.eql(u8, testing.defaultSessionId(a), testing.defaultSessionId(b)));
     try testing.expect(a.group_id != b.group_id);
 
     try ctx.processMessage(.{ .id = 2, .method = "Target.getTargets" });
@@ -2254,21 +2236,21 @@ test "cdp.target: several targets in one browser context" {
     try navigateTarget(&ctx, b, 4, "cdp/dom2.html");
 
     // Each session evaluates in its own page.
-    try ctx.processMessage(.{ .id = 5, .method = "Runtime.evaluate", .sessionId = a.session_id.?, .params = .{ .expression = "location.pathname" } });
+    try ctx.processMessage(.{ .id = 5, .method = "Runtime.evaluate", .sessionId = testing.defaultSessionId(a), .params = .{ .expression = "location.pathname" } });
     try ctx.expectSentResult(.{ .result = .{ .type = "string", .value = "/src/browser/tests/cdp/dom1.html" } }, .{ .id = 5 });
-    try ctx.processMessage(.{ .id = 6, .method = "Runtime.evaluate", .sessionId = b.session_id.?, .params = .{ .expression = "location.pathname" } });
+    try ctx.processMessage(.{ .id = 6, .method = "Runtime.evaluate", .sessionId = testing.defaultSessionId(b), .params = .{ .expression = "location.pathname" } });
     try ctx.expectSentResult(.{ .result = .{ .type = "string", .value = "/src/browser/tests/cdp/dom2.html" } }, .{ .id = 6 });
 
     // Each page has its own history: the navigation replaced the initial
     // about:blank entry.
-    try ctx.processMessage(.{ .id = 7, .method = "Runtime.evaluate", .sessionId = a.session_id.?, .params = .{ .expression = "history.length" } });
+    try ctx.processMessage(.{ .id = 7, .method = "Runtime.evaluate", .sessionId = testing.defaultSessionId(a), .params = .{ .expression = "history.length" } });
     try ctx.expectSentResult(.{ .result = .{ .type = "number", .value = 1 } }, .{ .id = 7 });
-    try ctx.processMessage(.{ .id = 9, .method = "Runtime.evaluate", .sessionId = b.session_id.?, .params = .{ .expression = "history.length" } });
+    try ctx.processMessage(.{ .id = 9, .method = "Runtime.evaluate", .sessionId = testing.defaultSessionId(b), .params = .{ .expression = "history.length" } });
     try ctx.expectSentResult(.{ .result = .{ .type = "number", .value = 1 } }, .{ .id = 9 });
 
     // DOM node ids belong to their target.
-    try ctx.processMessage(.{ .id = 8, .method = "DOM.getDocument", .sessionId = a.session_id.? });
-    try ctx.expectSentResult(null, .{ .id = 8, .session_id = a.session_id.? });
+    try ctx.processMessage(.{ .id = 8, .method = "DOM.getDocument", .sessionId = testing.defaultSessionId(a) });
+    try ctx.expectSentResult(null, .{ .id = 8, .session_id = testing.defaultSessionId(a) });
     try testing.expect(a.node_registry.lookup_by_id.count() > 0);
     try testing.expectEqual(0, b.node_registry.lookup_by_id.count());
 }
@@ -2281,18 +2263,18 @@ test "cdp.target: page events go to the session of their target" {
     const a = targets[0];
     const b = targets[1];
 
-    try ctx.processMessage(.{ .id = 2, .method = "Network.enable", .sessionId = a.session_id.? });
-    try ctx.processMessage(.{ .id = 3, .method = "Network.enable", .sessionId = b.session_id.? });
-    try ctx.processMessage(.{ .id = 4, .method = "Runtime.enable", .sessionId = a.session_id.? });
-    try ctx.processMessage(.{ .id = 6, .method = "Page.enable", .sessionId = a.session_id.? });
-    try ctx.processMessage(.{ .id = 7, .method = "Page.enable", .sessionId = b.session_id.? });
+    try ctx.processMessage(.{ .id = 2, .method = "Network.enable", .sessionId = testing.defaultSessionId(a) });
+    try ctx.processMessage(.{ .id = 3, .method = "Network.enable", .sessionId = testing.defaultSessionId(b) });
+    try ctx.processMessage(.{ .id = 4, .method = "Runtime.enable", .sessionId = testing.defaultSessionId(a) });
+    try ctx.processMessage(.{ .id = 6, .method = "Page.enable", .sessionId = testing.defaultSessionId(a) });
+    try ctx.processMessage(.{ .id = 7, .method = "Page.enable", .sessionId = testing.defaultSessionId(b) });
 
     try navigateTarget(&ctx, b, 5, "cdp/dom2.html");
 
     const requests = try sentEvents(&ctx, "Network.requestWillBeSent");
     try testing.expect(requests.len > 0);
     for (requests) |msg| {
-        try testing.expectEqual(b.session_id.?, msg.object.get("sessionId").?.string);
+        try testing.expectEqual(testing.defaultSessionId(b), msg.object.get("sessionId").?.string);
     }
 
     // Runtime is enabled on A only, which must not see B's contexts.
@@ -2306,7 +2288,7 @@ test "cdp.target: page events go to the session of their target" {
     const navigated = try sentEvents(&ctx, "Page.frameNavigated");
     try testing.expect(navigated.len > 0);
     for (navigated) |msg| {
-        try testing.expectEqual(b.session_id.?, msg.object.get("sessionId").?.string);
+        try testing.expectEqual(testing.defaultSessionId(b), msg.object.get("sessionId").?.string);
     }
 }
 
@@ -2319,7 +2301,7 @@ test "cdp.target: closing a target keeps the others" {
     const a = targets[0];
     const b = targets[1];
     const a_target_id = a.target_id.?;
-    const b_session_id = b.session_id.?;
+    const b_session_id = testing.defaultSessionId(b);
 
     try ctx.processMessage(.{ .id = 2, .method = "Target.closeTarget", .params = .{ .targetId = &a_target_id } });
     try ctx.expectSentResult(.{ .success = true }, .{ .id = 2 });
@@ -2349,15 +2331,15 @@ test "cdp.target: a frame id of another target is rejected" {
     const a_frame_id = &id.toFrameId(a.frame_id.?);
     const b_frame_id = &id.toFrameId(b.frame_id.?);
 
-    try ctx.processMessage(.{ .id = 2, .method = "Page.createIsolatedWorld", .sessionId = a.session_id.?, .params = .{ .frameId = b_frame_id, .worldName = "utility" } });
+    try ctx.processMessage(.{ .id = 2, .method = "Page.createIsolatedWorld", .sessionId = testing.defaultSessionId(a), .params = .{ .frameId = b_frame_id, .worldName = "utility" } });
     try ctx.expectSentError(-32000, "Frame with the given id does not belong to the target.", .{ .id = 2 });
     try testing.expectEqual(0, a.isolated_worlds.items.len);
 
-    try ctx.processMessage(.{ .id = 3, .method = "Accessibility.getFullAXTree", .sessionId = a.session_id.?, .params = .{ .frameId = b_frame_id } });
+    try ctx.processMessage(.{ .id = 3, .method = "Accessibility.getFullAXTree", .sessionId = testing.defaultSessionId(a), .params = .{ .frameId = b_frame_id } });
     try ctx.expectSentError(-32000, "Frame with the given id does not belong to the target.", .{ .id = 3 });
 
     // The target's own frame still works.
-    try ctx.processMessage(.{ .id = 4, .method = "Page.createIsolatedWorld", .sessionId = a.session_id.?, .params = .{ .frameId = a_frame_id, .worldName = "utility" } });
+    try ctx.processMessage(.{ .id = 4, .method = "Page.createIsolatedWorld", .sessionId = testing.defaultSessionId(a), .params = .{ .frameId = a_frame_id, .worldName = "utility" } });
     try testing.expect(try sentResult(&ctx, 4) != null);
     try testing.expectEqual(1, a.isolated_worlds.items.len);
 }
@@ -2382,7 +2364,7 @@ test "cdp.target: setAutoAttach on a page session doesn't attach new pages" {
     const bc = &ctx.cdp().browser_context.?;
     const first = try testing.firstTarget(bc);
     try ctx.processMessage(.{ .id = 2, .method = "Target.attachToTarget", .params = .{ .targetId = &first.target_id.? } });
-    const first_session_id = first.session_id.?;
+    const first_session_id = testing.defaultSessionId(first);
 
     try ctx.processMessage(.{ .id = 3, .method = "Target.setAutoAttach", .sessionId = first_session_id, .params = .{ .autoAttach = true, .waitForDebuggerOnStart = false, .flatten = true } });
     try ctx.expectSentResult(null, .{ .id = 3, .session_id = first_session_id });
@@ -2390,10 +2372,10 @@ test "cdp.target: setAutoAttach on a page session doesn't attach new pages" {
 
     try ctx.processMessage(.{ .id = 4, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
     const second = bc.targets.items[1];
-    try testing.expectEqual(null, second.session_id);
+    try testing.expectEqual(null, second.bc.defaultSession(second));
 
     try ctx.processMessage(.{ .id = 5, .method = "Target.attachToTarget", .params = .{ .targetId = &second.target_id.? } });
-    try ctx.expectSentResult(.{ .sessionId = second.session_id.? }, .{ .id = 5 });
+    try ctx.expectSentResult(.{ .sessionId = testing.defaultSessionId(second) }, .{ .id = 5 });
     try testing.expectEqual(2, bc.attached_sessions.count());
 }
 

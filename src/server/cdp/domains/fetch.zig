@@ -98,7 +98,7 @@ const EnableParam = struct {
 const AttachedSession = CDP.BrowserContext.AttachedSession;
 
 // Fetch state is per session: the one the command was sent through, else the
-// target's primary session.
+// target's oldest session.
 fn commandSession(cmd: *CDP.Command) !*AttachedSession {
     return cmd.attachedSession() orelse error.UnknownSessionId;
 }

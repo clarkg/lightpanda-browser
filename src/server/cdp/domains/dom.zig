@@ -1914,7 +1914,7 @@ test "cdp.dom: documentUpdated goes to each session with DOM on" {
 
 // Navigates the target to cdp/dom1.html plus `query` from its first session.
 fn navigate(ctx: *testing.TestContext, target: *CDP.Target, msg_id: usize, comptime query: []const u8) !void {
-    try ctx.processMessage(.{ .id = msg_id, .method = "Page.navigate", .sessionId = target.session_id.?, .params = .{
+    try ctx.processMessage(.{ .id = msg_id, .method = "Page.navigate", .sessionId = testing.defaultSessionId(target), .params = .{
         .url = "http://127.0.0.1:9582/src/browser/tests/cdp/dom1.html" ++ query,
     } });
     var runner = target.session.runner(.{});

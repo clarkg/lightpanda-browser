@@ -109,13 +109,6 @@ target_id: ?[14]u8 = null,
 // sessions connect to it, so they only see this page's contexts.
 group_id: js.Inspector.GroupId,
 
-// The primary CDP session's id. After the target is created, the client
-// "attaches" to it (either explicitly or automatically). We return a
-// "sessionId" which identifies this link. `sessionId` is the how the CDP
-// client informs us what it's trying to manipulate. Also in the
-// BrowserContext's `attached_sessions`.
-session_id: ?[]const u8 = null,
-
 // The auto-attached sessions that reported waitingForDebugger: true and
 // have not resumed. While any is left, the page's first navigation waits
 // (see Page.startup). As in Chrome, an entry outlives its session's detach:
@@ -726,17 +719,12 @@ pub fn releaseDebuggerWaits(self: *Target, match: DebuggerWait.Match) void {
     }
 }
 
-/// The first session attached to the target.
-pub fn attachPrimarySession(self: *Target, session_id: []const u8) !*AttachedSession {
-    lp.assert(self.session_id == null, "CDP.Target.attachPrimarySession already attached", .{});
-    const attached = try self.bc.attachSession(self, session_id, null);
-    self.session_id = attached.id;
-    return attached;
-}
-
+/// The inspector session of `session_id`, else of the target's oldest session.
 pub fn inspectorSession(self: *const Target, session_id: ?[]const u8) !*js.Inspector.Session {
-    const id = session_id orelse self.session_id orelse return error.SessionNotAttached;
-    const attached = self.bc.attached_sessions.get(id) orelse return error.SessionNotAttached;
+    const attached = if (session_id) |id|
+        self.bc.attached_sessions.get(id) orelse return error.SessionNotAttached
+    else
+        self.bc.defaultSession(self) orelse return error.SessionNotAttached;
     if (attached.target != self) {
         return error.SessionNotAttached;
     }
