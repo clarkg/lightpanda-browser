@@ -3809,6 +3809,80 @@ const LoopTest = struct {
         return buf[start..][0..36].*;
     }
 
+    const Reply = struct {
+        buf: [4096]u8 = undefined,
+        len: usize = 0,
+
+        fn status(self: *const Reply) !u16 {
+            return statusOf(self.buf[0..self.len]);
+        }
+
+        fn body(self: *const Reply) []const u8 {
+            const response = self.buf[0..self.len];
+            const end = std.mem.find(u8, response, "\r\n\r\n") orelse return "";
+            return response[end + 4 ..];
+        }
+    };
+
+    fn statusOf(response: []const u8) !u16 {
+        const prefix = "HTTP/1.1 ";
+        if (!std.mem.startsWith(u8, response, prefix) or response.len < prefix.len + 3) {
+            return error.NoStatus;
+        }
+        return std.fmt.parseInt(u16, response[prefix.len..][0..3], 10);
+    }
+
+    // `request` on a connection of its own, and the whole response.
+    fn send(self: *LoopTest, request: []const u8) !Reply {
+        const client, _ = try self.accept();
+        defer sys_net.close(client);
+        try sys_net.writeAll(client, request);
+
+        var reply: Reply = .{};
+        while (true) {
+            try self.runUntilReadable(client);
+            const n = try posix.read(client, reply.buf[reply.len..]);
+            if (n == 0) {
+                return reply;
+            }
+            reply.len += n;
+            const length = try TestClient.responseLength(reply.buf[0..reply.len]) orelse continue;
+            if (reply.len >= length) {
+                return reply;
+            }
+        }
+    }
+
+    const PostedBrowser = struct {
+        id: [36]u8,
+        path_buf: [64]u8 = undefined,
+
+        // /devtools/browser/{id}
+        fn path(self: *PostedBrowser) []const u8 {
+            return std.mem.print(&self.path_buf, "/devtools/browser/{s}", .{&self.id}) catch unreachable;
+        }
+    };
+
+    // POST /devtools/browser with `body`: a browser clients join by URL.
+    fn postBrowser(self: *LoopTest, body: []const u8) !PostedBrowser {
+        var request_buf: [256]u8 = undefined;
+        const reply = try self.send(try std.mem.print(&request_buf, "POST /devtools/browser HTTP/1.1\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body }));
+        try testing.expectEqual(200, try reply.status());
+
+        const parsed = try std.json.parseFromSlice(struct {
+            browserId: []const u8,
+            webSocketDebuggerUrl: []const u8,
+        }, testing.allocator, reply.body(), .{});
+        defer parsed.deinit();
+        try testing.expectEqual(36, parsed.value.browserId.len);
+        var browser: PostedBrowser = .{ .id = parsed.value.browserId[0..36].* };
+
+        var url_buf: [128]u8 = undefined;
+        const url = try std.mem.print(&url_buf, "ws://127.0.0.1:{d}{s}", .{ self.address.getPort(), browser.path() });
+        try testing.expectEqualSlices(u8, url, parsed.value.webSocketDebuggerUrl);
+        return browser;
+    }
+
     fn expectResponse(self: *const LoopTest, client: posix.socket_t, prefix: []const u8) !void {
         _ = self;
         var buf: [512]u8 = undefined;
@@ -4066,25 +4140,65 @@ const LoopClient = struct {
     lt: *LoopTest,
     socket: posix.socket_t,
     reader: WS.ReaderNoMask,
+    // the last id command() used
+    next_id: i64 = 100,
 
     // Connects and upgrades to `path`.
     fn open(lt: *LoopTest, path: []const u8) !LoopClient {
+        switch (try tryOpen(lt, path, "")) {
+            .open => |c| return c,
+            .refused => |status| {
+                try testing.expectEqual(101, status);
+                unreachable;
+            },
+        }
+    }
+
+    // Joins a shared browser at `path`. A join that comes before the browser
+    // has handed its previous client's link back gets 503, and retries.
+    fn rejoin(lt: *LoopTest, path: []const u8) !LoopClient {
+        for (0..400) |_| {
+            switch (try tryOpen(lt, path, "")) {
+                .open => |c| return c,
+                .refused => |status| {
+                    try testing.expectEqual(503, status);
+                    lt.runFor(5);
+                },
+            }
+        }
+        return error.Timeout;
+    }
+
+    const Opened = union(enum) {
+        open: LoopClient,
+        // the status that refused the upgrade
+        refused: u16,
+    };
+
+    // Connects and asks to upgrade to `path`, with `headers` (each ending in
+    // \r\n) added to the request.
+    fn tryOpen(lt: *LoopTest, path: []const u8, headers: []const u8) !Opened {
         const socket, _ = try lt.accept();
         errdefer sys_net.close(socket);
 
-        var request_buf: [256]u8 = undefined;
+        var request_buf: [512]u8 = undefined;
         try sys_net.writeAll(socket, try std.mem.print(&request_buf, "GET {s} HTTP/1.1\r\n" ++
             "Connection: upgrade\r\n" ++
             "Upgrade: websocket\r\n" ++
             "sec-websocket-version:13\r\n" ++
-            "sec-websocket-key: this is my key\r\n\r\n", .{path}));
+            "{s}" ++
+            "sec-websocket-key: this is my key\r\n\r\n", .{ path, headers }));
         try lt.runUntilReadable(socket);
-        // the 101 is one write, and nothing follows it until we send a command
+        // the 101 is one write, and nothing follows it until we send a command;
+        // a refusal is one write too
         var response_buf: [256]u8 = undefined;
         const n = try posix.read(socket, &response_buf);
-        try testing.expect(std.mem.startsWith(u8, response_buf[0..n], "HTTP/1.1 101 "));
-
-        return .{ .lt = lt, .socket = socket, .reader = try .init(testing.allocator, 64 * 1024) };
+        const status = try LoopTest.statusOf(response_buf[0..n]);
+        if (status != 101) {
+            sys_net.close(socket);
+            return .{ .refused = status };
+        }
+        return .{ .open = .{ .lt = lt, .socket = socket, .reader = try .init(testing.allocator, 64 * 1024) } };
     }
 
     fn deinit(self: *LoopClient) void {
@@ -4156,6 +4270,97 @@ const LoopClient = struct {
         const session_id = attached.value.object.get("result").?.object.get("sessionId").?.string;
         @memcpy(buf[0..session_id.len], session_id);
         return buf[0..session_id.len];
+    }
+
+    // Sends `method` with `params` (a JSON object, or "{}") on `session_id`,
+    // or on the root, and returns its reply.
+    fn command(self: *LoopClient, method: []const u8, params: []const u8, session_id: ?[]const u8) !std.json.Parsed(std.json.Value) {
+        self.next_id += 1;
+        var command_buf: [2048]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&command_buf);
+        try w.print("{{\"id\":{d},\"method\":\"{s}\",\"params\":{s}", .{ self.next_id, method, params });
+        if (session_id) |sid| {
+            try w.print(",\"sessionId\":\"{s}\"", .{sid});
+        }
+        try w.writeAll("}");
+        return self.call(self.next_id, w.buffered());
+    }
+
+    // The JSON of `expression`'s value on `session_id`, in `buf`.
+    fn evaluate(self: *LoopClient, session_id: []const u8, expression: []const u8, buf: []u8) ![]const u8 {
+        var params_buf: [1024]u8 = undefined;
+        const params = try std.mem.print(&params_buf, "{{\"expression\":{f},\"returnByValue\":true}}", .{std.json.fmt(expression, .{})});
+        const reply = try self.command("Runtime.evaluate", params, session_id);
+        defer reply.deinit();
+        const result = reply.value.object.get("result") orelse return error.NoResult;
+        const value = result.object.get("result").?.object.get("value") orelse return error.NoValue;
+        return std.mem.print(buf, "{f}", .{std.json.fmt(value, .{})});
+    }
+
+    // Until the document on `session_id` has loaded.
+    fn waitLoaded(self: *LoopClient, session_id: []const u8) !void {
+        var buf: [64]u8 = undefined;
+        for (0..300) |_| {
+            if (std.mem.eql(u8, try self.evaluate(session_id, "document.readyState", &buf), "\"complete\"")) {
+                return;
+            }
+            self.lt.runFor(10);
+        }
+        return error.Timeout;
+    }
+
+    const Page = struct {
+        target_buf: [32]u8 = undefined,
+        target_len: usize = 0,
+        session_buf: [32]u8 = undefined,
+        session_len: usize = 0,
+
+        fn target(self: *const Page) []const u8 {
+            return self.target_buf[0..self.target_len];
+        }
+
+        fn session(self: *const Page) []const u8 {
+            return self.session_buf[0..self.session_len];
+        }
+    };
+
+    // A new tab at `url`, with a session of ours on it.
+    fn newPage(self: *LoopClient, url: []const u8) !Page {
+        var page: Page = .{};
+        var params_buf: [256]u8 = undefined;
+        {
+            const created = try self.command("Target.createTarget", try std.mem.print(&params_buf, "{{\"url\":\"{s}\"}}", .{url}), null);
+            defer created.deinit();
+            const target_id = created.value.object.get("result").?.object.get("targetId").?.string;
+            @memcpy(page.target_buf[0..target_id.len], target_id);
+            page.target_len = target_id.len;
+        }
+        try self.attach(&page);
+        return page;
+    }
+
+    // A session of ours on `page`'s target.
+    fn attach(self: *LoopClient, page: *Page) !void {
+        var params_buf: [256]u8 = undefined;
+        const attached = try self.command("Target.attachToTarget", try std.mem.print(&params_buf, "{{\"targetId\":\"{s}\",\"flatten\":true}}", .{page.target()}), null);
+        defer attached.deinit();
+        const session_id = attached.value.object.get("result").?.object.get("sessionId").?.string;
+        @memcpy(page.session_buf[0..session_id.len], session_id);
+        page.session_len = session_id.len;
+    }
+
+    // Reads until an event `method` arrives.
+    fn waitEvent(self: *LoopClient, method: []const u8) !void {
+        while (true) {
+            const msg = try self.next();
+            if (msg.type != .text) continue;
+            const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, msg.data, .{});
+            defer parsed.deinit();
+            const got = parsed.value.object.get("method") orelse continue;
+            if (std.mem.eql(u8, got.string, method)) {
+                return;
+            }
+        }
     }
 
     const Rest = struct {
@@ -4420,4 +4625,409 @@ test "server: a websocket the loop can't poll goes back to its session" {
     defer ws.deinit();
     const status = try ws.call(1, "{\"id\":1,\"method\":\"session.status\"}");
     defer status.deinit();
+}
+
+// A browser that outlives its connection (design 7.1, 7.4). POST
+// /devtools/browser makes one, its URL joins it, and it ends on DELETE, the
+// idle reaper or shutdown. GET / stays a private browser nobody can join.
+
+const test_page = "http://127.0.0.1:9582/src/browser/tests/cdp/dom1.html";
+
+fn expectJoinRefused(lt: *LoopTest, path: []const u8, headers: []const u8, status: u16) !void {
+    switch (try LoopClient.tryOpen(lt, path, headers)) {
+        .open => |c| {
+            var joined = c;
+            joined.deinit();
+            return error.TestUnexpectedResult;
+        },
+        .refused => |got| try testing.expectEqual(status, got),
+    }
+}
+
+fn deleteBrowser(lt: *LoopTest, path: []const u8) !LoopTest.Reply {
+    var request_buf: [128]u8 = undefined;
+    return lt.send(try std.mem.print(&request_buf, "DELETE {s} HTTP/1.1\r\n\r\n", .{path}));
+}
+
+test "server: POST /devtools/browser makes a browser a client joins by URL" {
+    var lt = try LoopTest.init();
+    defer lt.deinit();
+
+    var browser = try lt.postBrowser("");
+    // a worker with no socket yet
+    try testing.expectEqual(1, lt.server.worker_pool.live);
+
+    var ws = try LoopClient.rejoin(&lt, browser.path());
+    defer ws.deinit();
+    {
+        const version = try ws.command("Browser.getVersion", "{}", null);
+        defer version.deinit();
+        try testing.expect(version.value.object.get("result") != null);
+    }
+
+    // Only the POST's answer names the browser.
+    for ([_][]const u8{ "/json/version", "/json/list", "/json" }) |path| {
+        var request_buf: [64]u8 = undefined;
+        const reply = try lt.send(try std.mem.print(&request_buf, "GET {s} HTTP/1.1\r\n\r\n", .{path}));
+        try testing.expectEqual(200, try reply.status());
+        try testing.expectEqual(null, std.mem.find(u8, reply.buf[0..reply.len], &browser.id));
+    }
+}
+
+// The pages, their documents and their cookies stay with the browser when its
+// client leaves, whichever way it leaves, and the next client finds them.
+test "server: a joinable browser keeps its pages across a leave and a rejoin" {
+    const Ending = enum { close_frame, eof };
+    for ([_]Ending{ .close_frame, .eof }) |ending| {
+        errdefer std.debug.print("ending: {s}\n", .{@tagName(ending)});
+        var lt = try LoopTest.init();
+        defer lt.deinit();
+        var browser = try lt.postBrowser("");
+
+        var page: LoopClient.Page = undefined;
+        {
+            var a = try LoopClient.rejoin(&lt, browser.path());
+            defer a.deinit();
+            page = try a.newPage(test_page);
+            try a.waitLoaded(page.session());
+            var buf: [64]u8 = undefined;
+            _ = try a.evaluate(page.session(), "document.cookie = 'k=v'; window.x = 42; 1", &buf);
+            switch (ending) {
+                .close_frame => try a.sendFrame(8, ""),
+                .eof => try sys_net.shutdown(a.socket, .send),
+            }
+            const close_code: ?u16 = if (ending == .close_frame) 1000 else null;
+            try testing.expectEqual(close_code, (try a.readToEnd()).close_code);
+        }
+        try testing.expectEqual(1, lt.server.worker_pool.live);
+
+        var b = try LoopClient.rejoin(&lt, browser.path());
+        defer b.deinit();
+        {
+            const targets = try b.command("Target.getTargets", "{}", null);
+            defer targets.deinit();
+            const infos = targets.value.object.get("result").?.object.get("targetInfos").?.array.items;
+            try testing.expectEqual(1, infos.len);
+            try testing.expectEqualSlices(u8, page.target(), infos[0].object.get("targetId").?.string);
+        }
+        try b.attach(&page);
+        var buf: [64]u8 = undefined;
+        try testing.expectEqualSlices(u8, "\"k=v|42\"", try b.evaluate(page.session(), "document.cookie + '|' + window.x", &buf));
+    }
+}
+
+// One client at a time for now (CDP.MAX_CLIENTS).
+test "server: a second client of a joinable browser gets 503" {
+    var lt = try LoopTest.init();
+    defer lt.deinit();
+    var browser = try lt.postBrowser("");
+
+    var a = try LoopClient.rejoin(&lt, browser.path());
+    defer a.deinit();
+    try expectJoinRefused(&lt, browser.path(), "", 503);
+
+    // and the first is still served
+    const version = try a.command("Browser.getVersion", "{}", null);
+    defer version.deinit();
+    try testing.expect(version.value.object.get("result") != null);
+}
+
+// A bad id answers like a path that doesn't exist, whatever is wrong with it.
+// WebDriver's /session/{id} doesn't resolve a browser, nor the reverse.
+test "server: a wrong, malformed or deleted browser id gets 404" {
+    var lt = try LoopTest.init();
+    defer lt.deinit();
+    var browser = try lt.postBrowser("");
+    const session_id = try lt.postSession();
+
+    var suffixed_buf: [96]u8 = undefined;
+    var short_buf: [96]u8 = undefined;
+    var webdriver_buf: [96]u8 = undefined;
+    var crossed_buf: [96]u8 = undefined;
+    const paths = [_][]const u8{
+        "/devtools/browser/0b6a2c1e-6d0e-4c9a-9c5e-2f1d3e4a5b6c",
+        "/devtools/browser/abc",
+        try std.mem.print(&suffixed_buf, "{s}/x", .{browser.path()}),
+        try std.mem.print(&short_buf, "/devtools/browser/{s}", .{browser.id[0..35]}),
+        try std.mem.print(&webdriver_buf, "/session/{s}", .{&browser.id}),
+        try std.mem.print(&crossed_buf, "/devtools/browser/{s}", .{&session_id}),
+    };
+    for (paths) |path| {
+        errdefer std.debug.print("path: {s}\n", .{path});
+        try expectJoinRefused(&lt, path, "", 404);
+        try testing.expectEqual(404, try (try deleteBrowser(&lt, path)).status());
+    }
+
+    {
+        const reply = try deleteBrowser(&lt, browser.path());
+        try testing.expectEqual(200, try reply.status());
+        try testing.expectEqualSlices(u8, "{}", reply.body());
+    }
+    try expectJoinRefused(&lt, browser.path(), "", 404);
+    try testing.expectEqual(404, try (try deleteBrowser(&lt, browser.path())).status());
+}
+
+// A web page on the same machine can send a POST or a DELETE without a CORS
+// preflight, so those routes check Origin themselves, as the upgrade does.
+test "server: the browser routes refuse a disallowed Origin or Host" {
+    var lt = try LoopTest.init();
+    defer lt.deinit();
+
+    for ([_][]const u8{ "Origin: http://evil.test\r\n", "Host: evil.test\r\n" }) |header| {
+        var request_buf: [128]u8 = undefined;
+        const reply = try lt.send(try std.mem.print(&request_buf, "POST /devtools/browser HTTP/1.1\r\n{s}Content-Length: 0\r\n\r\n", .{header}));
+        try testing.expectEqual(403, try reply.status());
+        try testing.expectEqual(0, lt.server.worker_pool.live);
+    }
+
+    var browser = try lt.postBrowser("");
+    try expectJoinRefused(&lt, browser.path(), "Origin: http://evil.test\r\n", 403);
+    {
+        var request_buf: [128]u8 = undefined;
+        const reply = try lt.send(try std.mem.print(&request_buf, "DELETE {s} HTTP/1.1\r\nOrigin: http://evil.test\r\n\r\n", .{browser.path()}));
+        try testing.expectEqual(403, try reply.status());
+    }
+
+    // still there
+    var ws = try LoopClient.rejoin(&lt, browser.path());
+    defer ws.deinit();
+}
+
+test "server: DELETE ends a joinable browser and closes its client with a close frame" {
+    var lt = try LoopTest.init();
+    defer lt.deinit();
+    var browser = try lt.postBrowser("");
+
+    var ws = try LoopClient.rejoin(&lt, browser.path());
+    defer ws.deinit();
+    _ = try ws.newPage(test_page);
+
+    const reply = try deleteBrowser(&lt, browser.path());
+    try testing.expectEqual(200, try reply.status());
+    try testing.expectEqual(@as(?u16, 1000), (try ws.readToEnd()).close_code);
+    try lt.runUntilNoWorkers();
+}
+
+// The clock starts when the worker attaches with no client, and again at the
+// leave of its last client.
+test "server: a joinable browser with no client is reaped after the timeout, not before" {
+    var lt = try LoopTest.init();
+    defer lt.deinit();
+    lt.server.session_timeout_ms = 300;
+
+    const posted = lp.datetime.milliTimestamp(.boot);
+    _ = try lt.postBrowser("");
+    lt.runFor(150);
+    try testing.expectEqual(1, lt.server.worker_pool.live);
+    try lt.runUntilNoWorkers();
+    try testing.expect(lp.datetime.milliTimestamp(.boot) - posted >= 300);
+
+    var browser = try lt.postBrowser("");
+    {
+        var a = try LoopClient.rejoin(&lt, browser.path());
+        defer a.deinit();
+        // a client holds it past the timeout
+        lt.runFor(400);
+        try testing.expectEqual(1, lt.server.worker_pool.live);
+        try a.sendFrame(8, "");
+        _ = try a.readToEnd();
+    }
+    const left = lp.datetime.milliTimestamp(.boot);
+    lt.runFor(150);
+    try testing.expectEqual(1, lt.server.worker_pool.live);
+    try lt.runUntilNoWorkers();
+    // the clock started at the drop, a little before `left`
+    try testing.expect(lp.datetime.milliTimestamp(.boot) - left >= 250);
+}
+
+test "server: a rejoin before the deadline keeps a joinable browser" {
+    var lt = try LoopTest.init();
+    defer lt.deinit();
+    lt.server.session_timeout_ms = 300;
+    var browser = try lt.postBrowser("");
+
+    {
+        var a = try LoopClient.rejoin(&lt, browser.path());
+        defer a.deinit();
+        try a.sendFrame(8, "");
+        _ = try a.readToEnd();
+    }
+    lt.runFor(150);
+    var b = try LoopClient.rejoin(&lt, browser.path());
+    defer b.deinit();
+    lt.runFor(400);
+    try testing.expectEqual(1, lt.server.worker_pool.live);
+    const version = try b.command("Browser.getVersion", "{}", null);
+    defer version.deinit();
+    try testing.expect(version.value.object.get("result") != null);
+}
+
+// A leave doesn't stop the leaver's script, as in Chrome. The clock starts at
+// the drop, not when the worker gets to the leave, so a browser stuck in page
+// JS is still reaped, and the reaper's terminate stops the script.
+test "server: a joinable browser stuck in page JS is reaped after its client left" {
+    var lt = try LoopTest.init();
+    defer lt.deinit();
+    lt.server.session_timeout_ms = 300;
+    var browser = try lt.postBrowser("");
+
+    var a = try LoopClient.rejoin(&lt, browser.path());
+    defer a.deinit();
+    const page = try a.newPage("about:blank");
+    var command_buf: [256]u8 = undefined;
+    try a.send(try std.mem.print(&command_buf, "{{\"id\":1,\"method\":\"Runtime.evaluate\",\"params\":{{\"expression\":\"while (true) {{}}\"}},\"sessionId\":\"{s}\"}}", .{page.session()}));
+    lt.runFor(100);
+    try sys_net.shutdown(a.socket, .send);
+    try lt.runUntilNoWorkers();
+    _ = try a.readToEnd();
+}
+
+// The loop decides at the drop, so a join racing the leave gets 503 (before
+// the drop) or 404 (after), never the browser that is ending.
+test "server: closeOnLastDisconnect ends a joinable browser when its client leaves" {
+    var lt = try LoopTest.init();
+    defer lt.deinit();
+    var browser = try lt.postBrowser("{\"closeOnLastDisconnect\":true}");
+
+    {
+        var a = try LoopClient.rejoin(&lt, browser.path());
+        defer a.deinit();
+        {
+            const version = try a.command("Browser.getVersion", "{}", null);
+            defer version.deinit();
+        }
+        try a.sendFrame(8, "");
+        switch (try LoopClient.tryOpen(&lt, browser.path(), "")) {
+            .open => |c| {
+                var joined = c;
+                joined.deinit();
+                return error.TestUnexpectedResult;
+            },
+            .refused => |status| try testing.expect(status == 404 or status == 503),
+        }
+        try testing.expectEqual(@as(?u16, 1000), (try a.readToEnd()).close_code);
+    }
+    try expectJoinRefused(&lt, browser.path(), "", 404);
+    try lt.runUntilNoWorkers();
+}
+
+// The client pauses the request its page waits on synchronously, then leaves.
+// Its leave hands the request on at once, inside the wait, and the page goes
+// on, as in Chrome. In a private browser the same drop ends the browser.
+test "server: a client's leave during a sync wait doesn't abort the page" {
+    const Wait = enum { blocking_script, sync_xhr };
+    for ([_]Wait{ .blocking_script, .sync_xhr }) |wait| {
+        errdefer std.debug.print("wait: {s}\n", .{@tagName(wait)});
+        var lt = try LoopTest.init();
+        defer lt.deinit();
+        var browser = try lt.postBrowser("");
+
+        var page: LoopClient.Page = undefined;
+        {
+            var a = try LoopClient.rejoin(&lt, browser.path());
+            defer a.deinit();
+            var command_buf: [512]u8 = undefined;
+            switch (wait) {
+                .blocking_script => {
+                    page = try a.newPage("about:blank");
+                    (try a.command("Fetch.enable", "{\"patterns\":[{\"urlPattern\":\"*/sync_script.js\"}]}", page.session())).deinit();
+                    try a.send(try std.mem.print(&command_buf, "{{\"id\":1,\"method\":\"Page.navigate\",\"params\":{{\"url\":\"http://127.0.0.1:9582/src/browser/tests/cdp/sync_script.html\"}},\"sessionId\":\"{s}\"}}", .{page.session()}));
+                },
+                .sync_xhr => {
+                    page = try a.newPage(test_page);
+                    try a.waitLoaded(page.session());
+                    (try a.command("Fetch.enable", "{\"patterns\":[{\"urlPattern\":\"*/xhr\"}]}", page.session())).deinit();
+                    // its own Runtime.evaluate runs the XHR, so the leave
+                    // comes inside the evaluate, on the inspector session
+                    // that runs it
+                    const xhr = "const x = new XMLHttpRequest(); x.open('GET', 'http://127.0.0.1:9582/xhr', false); x.send(); window.syncStatus = x.status;";
+                    try a.send(try std.mem.print(&command_buf, "{{\"id\":1,\"method\":\"Runtime.evaluate\",\"params\":{{\"expression\":{f}}},\"sessionId\":\"{s}\"}}", .{ std.json.fmt(xhr, .{}), page.session() }));
+                },
+            }
+            try a.waitEvent("Fetch.requestPaused");
+            try sys_net.shutdown(a.socket, .send);
+            _ = try a.readToEnd();
+        }
+
+        var b = try LoopClient.rejoin(&lt, browser.path());
+        defer b.deinit();
+        try b.attach(&page);
+        var buf: [64]u8 = undefined;
+        const expression, const expected = switch (wait) {
+            .blocking_script => .{ "window.syncScriptRan === true", "true" },
+            .sync_xhr => .{ "window.syncStatus", "200" },
+        };
+        try testing.expectEqualSlices(u8, expected, try b.evaluate(page.session(), expression, &buf));
+    }
+}
+
+test "server: shutdown ends a joinable browser, with or without a client" {
+    var lt = try LoopTest.init();
+    defer lt.deinit();
+    _ = try lt.postBrowser("");
+    var browser = try lt.postBrowser("");
+    var ws = try LoopClient.rejoin(&lt, browser.path());
+    defer ws.deinit();
+    {
+        const version = try ws.command("Browser.getVersion", "{}", null);
+        defer version.deinit();
+    }
+
+    lt.server.shutdown();
+    // The close frame is best effort, as for a private browser: the loop
+    // shuts the link's read side, and the worker may see that EOF (the
+    // client's leave) before its pending terminate.
+    const close_code = (try ws.readToEnd()).close_code;
+    try testing.expect(close_code == null or close_code == 1001);
+    try lt.runUntilNoWorkers();
+    try testing.expect(lt.server.shutdown_begun);
+    try testing.expectEqual(0, lt.server.liveConnections());
+}
+
+// Open fds, counted by probing.
+fn countFds() usize {
+    var n: usize = 0;
+    for (0..4096) |fd| {
+        if (std.c.fcntl(@intCast(fd), posix.F.GETFD) != -1) {
+            n += 1;
+        }
+    }
+    return n;
+}
+
+// One client's join, command and leave, ending as `i` says.
+fn joinAndLeave(lt: *LoopTest, path: []const u8, i: usize) !void {
+    var c = try LoopClient.rejoin(lt, path);
+    defer c.deinit();
+    {
+        const version = try c.command("Browser.getVersion", "{}", null);
+        defer version.deinit();
+    }
+    if (i % 2 == 0) {
+        try c.sendFrame(8, "");
+    } else {
+        try sys_net.shutdown(c.socket, .send);
+    }
+    _ = try c.readToEnd();
+}
+
+// Each leave frees its client and its link with its socket, so join and leave
+// cycles leave the fd count where it was. The leak check covers memory.
+test "server: join and leave cycles leave no fd behind" {
+    if (comptime builtin.target.os.tag != .linux) {
+        return error.SkipZigTest;
+    }
+    var lt = try LoopTest.init();
+    defer lt.deinit();
+    var browser = try lt.postBrowser("");
+
+    // whatever the first join sets up for good
+    try joinAndLeave(&lt, browser.path(), 0);
+    lt.runFor(20);
+    const before = countFds();
+    for (1..41) |i| {
+        try joinAndLeave(&lt, browser.path(), i);
+    }
+    lt.runFor(20);
+    try testing.expectEqual(before, countFds());
 }
