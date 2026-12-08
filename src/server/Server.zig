@@ -5619,6 +5619,38 @@ test "server: a client that stops reading holds the others up once, then is let 
     while (try posix.read(a.socket, &drain) != 0) {}
 }
 
+// A client that the browser let go, because a send to it failed, has its
+// commands still queued dropped with it: a tab it asked for would be made
+// with a reply that can't reach it, and nobody would close it.
+test "server: the queued commands of a client that was let go are dropped" {
+    var lt = try LoopTest.init();
+    defer lt.deinit();
+    var browser = try lt.postBrowser("");
+    var b = try LoopClient.rejoin(&lt, browser.path());
+    defer b.deinit();
+    var a = try LoopClient.open(&lt, browser.path());
+    defer a.deinit();
+    const small = std.mem.toBytes(@as(c_int, 64 * 1024));
+    try posix.setsockopt(a.socket, posix.SOL.SOCKET, posix.SO.RCVBUF, &small);
+
+    var page = try b.newPage(test_page);
+    try b.waitLoaded(page.session());
+    var page_a = page;
+    try a.attach(&page_a);
+    (try a.command("Runtime.enable", "{}", page_a.session())).deinit();
+
+    // From here A reads nothing. B's console message is larger than A's
+    // socket holds, and while the send to A waits, A asks for a tab.
+    const flood = try b.sendCommand("Runtime.evaluate", "{\"expression\":\"console.log('x'.repeat(8 << 20)); 1\"}", page.session());
+    lt.runFor(100);
+    _ = try a.sendCommand("Target.createTarget", "{\"url\":\"about:blank\"}", null);
+    (try b.replyTo(flood)).deinit();
+
+    const targets = try b.command("Target.getTargets", "{}", null);
+    defer targets.deinit();
+    try testing.expectEqual(1, targets.value.object.get("result").?.object.get("targetInfos").?.array.items.len);
+}
+
 // On a Unix socket, a client that shuts its read side makes the next send to
 // it fail (EPIPE), while its write side stays open, so the loop reads no end.
 // The failed send shuts the link's socket, so the loop sees one and the
