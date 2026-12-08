@@ -86,7 +86,8 @@ message_arena: std.heap.ArenaAllocator,
 // loop (LP.waitUntil), dispatches messages inside the command on the stack.
 command_depth: u32 = 0,
 
-// A session detached or turned Fetch off since the last reap.
+// A session detached or turned Fetch off, a client left, or the context was
+// disposed, since the last reap.
 reap_due: bool = false,
 
 // Retained until the outermost notification handler returns.
@@ -347,7 +348,7 @@ pub fn interruptsSyncWait(self: *CDP, msg: *const Inbox.Message, wait: *const Ht
     };
     const teardown = std.meta.stringToEnum(Teardown, input.method) orelse return false;
     const client = self.commandClient(msg.client) orelse return false;
-    const bc = &(self.browser_context orelse return false);
+    const bc = self.liveBrowserContext() orelse return false;
     // As dispatchParsed resolves the session: another client's, an unknown
     // or a detached one is refused, and STARTUP closes no page.
     if (input.sessionId) |session_id| {
@@ -460,7 +461,11 @@ pub fn reap(self: *CDP) void {
     self.reap_due = false;
     // First the sessions, which name their client.
     if (self.browser_context) |*bc| {
-        bc.reap();
+        if (bc.disposed) {
+            self.freeBrowserContext();
+        } else {
+            bc.reap();
+        }
     }
     var i: usize = 0;
     while (i < self.clients.count()) {
@@ -524,7 +529,7 @@ fn dispatchParsed(self: *CDP, arena: Allocator, client: *Client, sender: Command
         .client = client,
         .arena = arena,
         .sender = sender,
-        .browser_context = if (self.browser_context) |*bc| bc else null,
+        .browser_context = self.liveBrowserContext(),
         .routing_session_id = input.sessionId orelse target_session_id,
     };
 
@@ -680,8 +685,13 @@ fn dispatchCommand(command: *Command, method: []const u8) !void {
 }
 
 pub fn createBrowserContext(self: *CDP) ![]const u8 {
-    if (self.browser_context != null) {
-        return error.AlreadyExists;
+    if (self.browser_context) |*bc| {
+        // A context disposed under another command keeps the browser's one
+        // session until that command is done.
+        if (!bc.disposed or self.command_depth > 1) {
+            return error.AlreadyExists;
+        }
+        self.freeBrowserContext();
     }
     const id = self.browser_context_id_gen.next();
 
@@ -692,8 +702,29 @@ pub fn createBrowserContext(self: *CDP) ![]const u8 {
     return id;
 }
 
+// The context, unless it was disposed and waits for CDP.reap.
+pub fn liveBrowserContext(self: *CDP) ?*BrowserContext {
+    const bc = &(self.browser_context orelse return null);
+    return if (bc.disposed) null else bc;
+}
+
+// Ends the context, whose targets are closed. A command under this one can
+// still run on its session: LP.waitUntil serves the inbox while it waits, and
+// its Runner holds the session. So there no command finds the context any
+// more, and CDP.reap frees it once no command is on the stack. That command
+// sees its page gone and ends.
 pub fn disposeBrowserContext(self: *CDP) void {
     const bc = &(self.browser_context orelse return);
+    if (self.command_depth > 1) {
+        bc.disposed = true;
+        self.reap_due = true;
+        return;
+    }
+    self.freeBrowserContext();
+}
+
+fn freeBrowserContext(self: *CDP) void {
+    const bc = &self.browser_context.?;
     bc.deinit();
     self.browser.closeSession();
     self.browser_context = null;
@@ -844,6 +875,10 @@ pub const BrowserContext = struct {
 
     http_proxy_changed: bool = false,
     user_agent_changed: bool = false,
+
+    // Disposed under another command: CDP.reap frees it (see
+    // CDP.disposeBrowserContext).
+    disposed: bool = false,
 
     // The last Browser.setDownloadBehavior's sender: a page session, a
     // browser session, or its client's root. Download events go there.
