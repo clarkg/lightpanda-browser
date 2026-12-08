@@ -1112,12 +1112,13 @@ pub const BrowserContext = struct {
     pub fn detachSession(self: *BrowserContext, session_id: []const u8) bool {
         const attached = self.attached_sessions.get(session_id) orelse return false;
         const target = attached.target;
-        // While the session still has its place among the target's sessions:
-        // the requests paused at it move on to the next one.
+        // Detached first, so the requests its release moves on send it
+        // nothing. It keeps its place among the target's sessions until
+        // they have moved on to the next one.
+        attached.state = .detached;
         target.fetchDisable(attached);
         _ = self.attached_sessions.orderedRemove(session_id);
         _ = self.dropDownloadBehavior(attached);
-        attached.state = .detached;
         self.detached.prepend(&attached.reap_node);
         self.cdp.reap_due = true;
         return true;

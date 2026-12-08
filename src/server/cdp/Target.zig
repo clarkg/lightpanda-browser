@@ -458,7 +458,7 @@ pub fn networkDisable(self: *Target, attached: *AttachedSession) void {
     self.clearCapturedResponses();
 }
 
-// The sessions on this target that enabled `domain`, in attach order.
+// The live sessions on this target that enabled `domain`, in attach order.
 pub fn sessionsWith(self: *const Target, domain: AttachedSession.Domain) SessionIterator {
     return .{ .target = self, .domain = domain };
 }
@@ -473,7 +473,7 @@ pub const SessionIterator = struct {
         while (self.index < attached_sessions.len) {
             const attached = attached_sessions[self.index];
             self.index += 1;
-            if (attached.target == self.target and attached.domains.contains(self.domain)) {
+            if (attached.target == self.target and attached.state == .live and attached.domains.contains(self.domain)) {
                 return attached;
             }
         }
