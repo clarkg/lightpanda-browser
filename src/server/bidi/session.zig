@@ -23,6 +23,7 @@ const builtin = @import("builtin");
 const uuidv4 = @import("../../id.zig").uuidv4;
 
 const BiDi = @import("BiDi.zig");
+const Inbox = @import("../../Inbox.zig");
 
 pub fn processMessage(cmd: *BiDi.Command, action: []const u8) !void {
     const command = std.meta.stringToEnum(enum {
@@ -109,7 +110,7 @@ fn end(cmd: *BiDi.Command) !void {
 
     const bidi = cmd.bidi;
     const arena = try bidi.browser.arena_pool.acquire(.tiny, "bidi session end");
-    bidi.inbox.push(arena, .quit);
+    bidi.inbox.push(arena, Inbox.no_client, .quit);
 }
 
 // Subscriptions are global (per-context filtering is not supported yet).

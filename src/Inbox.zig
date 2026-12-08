@@ -33,16 +33,32 @@ const BiDi = @import("server/bidi/BiDi.zig");
 const Link = @import("server/Link.zig");
 const http_command = @import("server/bidi/http_command.zig");
 
+const Allocator = std.mem.Allocator;
 const DoublyLinkedList = std.DoublyLinkedList;
 
 const Inbox = @This();
 
+// The websocket a message came from. The loop numbers each one and never
+// reuses a number in a server's life.
+pub const ClientId = u64;
+
+// For the messages no websocket sends: .quit and .bidi_http.
+pub const no_client: ClientId = 0;
+
+allocator: Allocator,
 mutex: std.Io.Mutex = .init,
 queue: DoublyLinkedList = .{},
 
-// Payload bytes sitting in the queue. Used to disconnect a client if we've
-// fallen too far behind (largely to protect against a misbehaving client)
-queued_bytes: usize = 0,
+// Payload bytes sitting in the queue, per client. Used to disconnect a client
+// that has fallen too far behind (largely to protect against a misbehaving
+// client) without dropping the others. An entry goes with its client's last
+// queued message, so a client that has left keeps counting what it queued
+// until the worker pops it, against an id nobody reuses.
+client_bytes: std.AutoHashMapUnmanaged(ClientId, usize) = .empty,
+
+pub fn init(allocator: Allocator) Inbox {
+    return .{ .allocator = allocator };
+}
 
 pub fn deinit(self: *Inbox) void {
     self.mutex.lockUncancelable(lp.io);
@@ -51,13 +67,13 @@ pub fn deinit(self: *Inbox) void {
         const msg: *Message = @fieldParentPtr("node", node);
         msg.discard();
     }
-    self.queued_bytes = 0;
+    self.client_bytes.deinit(self.allocator);
 }
 
-pub fn queuedBytes(self: *Inbox) usize {
+pub fn clientBytes(self: *Inbox, client: ClientId) usize {
     self.mutex.lockUncancelable(lp.io);
     defer self.mutex.unlock(lp.io);
-    return self.queued_bytes;
+    return self.client_bytes.get(client) orelse 0;
 }
 
 pub fn isEmpty(self: *Inbox) bool {
@@ -66,24 +82,43 @@ pub fn isEmpty(self: *Inbox) bool {
     return self.queue.first == null;
 }
 
-pub fn push(self: *Inbox, arena: *lp.Arena, payload: Message.Payload) void {
+pub fn push(self: *Inbox, arena: *lp.Arena, client: ClientId, payload: Message.Payload) void {
     const msg = arena.create(Message) catch |err| switch (err) {
         error.OutOfMemory => @panic("OOM"),
     };
 
-    msg.* = .{ .payload = payload, .arena = arena };
+    msg.* = .{ .client = client, .payload = payload, .arena = arena };
     self.mutex.lockUncancelable(lp.io);
     defer self.mutex.unlock(lp.io);
-    self.queued_bytes += payload.size();
+    const size = payload.size();
+    if (size > 0) {
+        const bytes = self.client_bytes.getOrPutValue(self.allocator, client, 0) catch |err| switch (err) {
+            error.OutOfMemory => @panic("OOM"),
+        };
+        bytes.value_ptr.* += size;
+    }
     self.queue.append(&msg.node);
 }
 
 pub fn pop(self: *Inbox) ?*Message {
     self.mutex.lockUncancelable(lp.io);
     defer self.mutex.unlock(lp.io);
-    const node = self.queue.popFirst() orelse return null;
+    const node = self.queue.first orelse return null;
+    return self.take(node);
+}
+
+// Under the mutex.
+fn take(self: *Inbox, node: *DoublyLinkedList.Node) *Message {
+    self.queue.remove(node);
     const msg: *Message = @fieldParentPtr("node", node);
-    self.queued_bytes -= msg.payload.size();
+    const size = msg.payload.size();
+    if (size > 0) {
+        const bytes = self.client_bytes.getPtr(msg.client).?;
+        bytes.* -= size;
+        if (bytes.* == 0) {
+            _ = self.client_bytes.remove(msg.client);
+        }
+    }
     return msg;
 }
 
@@ -112,11 +147,8 @@ pub fn popIf(self: *Inbox, predicate: *const fn (*Message) bool) ?*Message {
     defer self.mutex.unlock(lp.io);
     var it = self.queue.first;
     while (it) |node| : (it = node.next) {
-        const msg: *Message = @fieldParentPtr("node", node);
-        if (predicate(msg)) {
-            self.queue.remove(node);
-            self.queued_bytes -= msg.payload.size();
-            return msg;
+        if (predicate(@fieldParentPtr("node", node))) {
+            return self.take(node);
         }
     }
     return null;
@@ -124,6 +156,8 @@ pub fn popIf(self: *Inbox, predicate: *const fn (*Message) bool) ?*Message {
 
 pub const Message = struct {
     arena: *lp.Arena,
+    // The websocket it came from, or the one it's about (.link, .disconnect).
+    client: ClientId = no_client,
     payload: Payload,
     node: DoublyLinkedList.Node = .{},
 
@@ -216,22 +250,22 @@ const testing = @import("testing.zig");
 test "Inbox: push then pop returns FIFO order" {
     const arena_pool = &testing.test_app.arena_pool;
 
-    var inbox = Inbox{};
+    var inbox: Inbox = .init(testing.allocator);
     defer inbox.deinit();
 
     {
         const arena = try arena_pool.acquire(.tiny, "inbox test");
-        inbox.push(arena, .{ .ping = try arena.dupe(u8, "first") });
+        inbox.push(arena, no_client, .{ .ping = try arena.dupe(u8, "first") });
     }
 
     {
         const arena = try arena_pool.acquire(.tiny, "inbox test");
-        inbox.push(arena, .{ .ping = try arena.dupe(u8, "second") });
+        inbox.push(arena, no_client, .{ .ping = try arena.dupe(u8, "second") });
     }
 
     {
         const arena = try arena_pool.acquire(.tiny, "inbox test");
-        inbox.push(arena, .{ .disconnect = null });
+        inbox.push(arena, no_client, .{ .disconnect = null });
     }
 
     {
@@ -255,14 +289,14 @@ test "Inbox: push then pop returns FIFO order" {
 test "Inbox: deinit frees remaining items" {
     const arena_pool = &testing.test_app.arena_pool;
 
-    var inbox = Inbox{};
+    var inbox: Inbox = .init(testing.allocator);
     {
         const arena = try arena_pool.acquire(.tiny, "inbox test");
-        inbox.push(arena, .{ .ping = try arena.dupe(u8, "leftover") });
+        inbox.push(arena, no_client, .{ .ping = try arena.dupe(u8, "leftover") });
     }
     {
         const arena = try arena_pool.acquire(.tiny, "inbox test");
-        inbox.push(arena, .{ .disconnect = error.PeerClosed });
+        inbox.push(arena, no_client, .{ .disconnect = error.PeerClosed });
     }
 
     inbox.deinit();
@@ -282,23 +316,23 @@ fn testIsPing(msg: *Message) bool {
 }
 
 test "Inbox: popIf on empty queue returns null" {
-    var inbox = Inbox{};
+    var inbox: Inbox = .init(testing.allocator);
     defer inbox.deinit();
     try testing.expect(inbox.popIf(testAlwaysTrue) == null);
 }
 
 test "Inbox: popIf with no match leaves queue intact" {
     const arena_pool = &testing.test_app.arena_pool;
-    var inbox = Inbox{};
+    var inbox: Inbox = .init(testing.allocator);
     defer inbox.deinit();
 
     {
         const arena = try arena_pool.acquire(.tiny, "popif test");
-        inbox.push(arena, .{ .ping = try arena.dupe(u8, "first") });
+        inbox.push(arena, no_client, .{ .ping = try arena.dupe(u8, "first") });
     }
     {
         const arena = try arena_pool.acquire(.tiny, "popif test");
-        inbox.push(arena, .{ .ping = try arena.dupe(u8, "second") });
+        inbox.push(arena, no_client, .{ .ping = try arena.dupe(u8, "second") });
     }
 
     try testing.expect(inbox.popIf(testAlwaysFalse) == null);
@@ -319,16 +353,16 @@ test "Inbox: popIf with no match leaves queue intact" {
 
 test "Inbox: popIf with always-true predicate behaves like pop" {
     const arena_pool = &testing.test_app.arena_pool;
-    var inbox = Inbox{};
+    var inbox: Inbox = .init(testing.allocator);
     defer inbox.deinit();
 
     {
         const arena = try arena_pool.acquire(.tiny, "popif test");
-        inbox.push(arena, .{ .ping = try arena.dupe(u8, "a") });
+        inbox.push(arena, no_client, .{ .ping = try arena.dupe(u8, "a") });
     }
     {
         const arena = try arena_pool.acquire(.tiny, "popif test");
-        inbox.push(arena, .{ .ping = try arena.dupe(u8, "b") });
+        inbox.push(arena, no_client, .{ .ping = try arena.dupe(u8, "b") });
     }
 
     {
@@ -346,20 +380,20 @@ test "Inbox: popIf with always-true predicate behaves like pop" {
 
 test "Inbox: popIf cherry-picks middle, preserves order of remainder" {
     const arena_pool = &testing.test_app.arena_pool;
-    var inbox = Inbox{};
+    var inbox: Inbox = .init(testing.allocator);
     defer inbox.deinit();
 
     {
         const arena = try arena_pool.acquire(.tiny, "popif test");
-        inbox.push(arena, .{ .disconnect = null });
+        inbox.push(arena, no_client, .{ .disconnect = null });
     }
     {
         const arena = try arena_pool.acquire(.tiny, "popif test");
-        inbox.push(arena, .{ .ping = try arena.dupe(u8, "middle") });
+        inbox.push(arena, no_client, .{ .ping = try arena.dupe(u8, "middle") });
     }
     {
         const arena = try arena_pool.acquire(.tiny, "popif test");
-        inbox.push(arena, .{ .disconnect = error.PeerClosed });
+        inbox.push(arena, no_client, .{ .disconnect = error.PeerClosed });
     }
 
     // testIsPing skips the disconnect at the head and picks the middle.
@@ -385,20 +419,20 @@ test "Inbox: popIf cherry-picks middle, preserves order of remainder" {
 
 test "Inbox: popIf picks first match in FIFO order" {
     const arena_pool = &testing.test_app.arena_pool;
-    var inbox = Inbox{};
+    var inbox: Inbox = .init(testing.allocator);
     defer inbox.deinit();
 
     {
         const arena = try arena_pool.acquire(.tiny, "popif test");
-        inbox.push(arena, .{ .ping = try arena.dupe(u8, "first") });
+        inbox.push(arena, no_client, .{ .ping = try arena.dupe(u8, "first") });
     }
     {
         const arena = try arena_pool.acquire(.tiny, "popif test");
-        inbox.push(arena, .{ .disconnect = null });
+        inbox.push(arena, no_client, .{ .disconnect = null });
     }
     {
         const arena = try arena_pool.acquire(.tiny, "popif test");
-        inbox.push(arena, .{ .ping = try arena.dupe(u8, "second") });
+        inbox.push(arena, no_client, .{ .ping = try arena.dupe(u8, "second") });
     }
 
     const m = inbox.popIf(testIsPing).?;
@@ -406,32 +440,34 @@ test "Inbox: popIf picks first match in FIFO order" {
     try testing.expectEqual("first", m.payload.ping);
 }
 
-test "Inbox: queued bytes track the payloads" {
+test "Inbox: queued bytes are counted per client" {
     const arena_pool = &testing.test_app.arena_pool;
 
-    var inbox = Inbox{};
+    var inbox: Inbox = .init(testing.allocator);
     defer inbox.deinit();
 
-    try testing.expectEqual(0, inbox.queuedBytes());
+    try testing.expectEqual(0, inbox.clientBytes(1));
 
     {
         const arena = try arena_pool.acquire(.tiny, "inbox test");
-        inbox.push(arena, .{ .ping = try arena.dupe(u8, "12345") });
+        inbox.push(arena, 1, .{ .ping = try arena.dupe(u8, "12345") });
     }
-    try testing.expectEqual(5, inbox.queuedBytes());
+    try testing.expectEqual(5, inbox.clientBytes(1));
 
     {
         // control payloads are free; only what the peer sends counts
         const arena = try arena_pool.acquire(.tiny, "inbox test");
-        inbox.push(arena, .{ .disconnect = null });
+        inbox.push(arena, 1, .{ .disconnect = null });
     }
-    try testing.expectEqual(5, inbox.queuedBytes());
+    try testing.expectEqual(5, inbox.clientBytes(1));
 
     {
+        // another client's bytes are its own
         const arena = try arena_pool.acquire(.tiny, "inbox test");
-        inbox.push(arena, .{ .bidi = .{ .raw = try arena.dupe(u8, "abc"), .input = null } });
+        inbox.push(arena, 2, .{ .bidi = .{ .raw = try arena.dupe(u8, "abc"), .input = null } });
     }
-    try testing.expectEqual(8, inbox.queuedBytes());
+    try testing.expectEqual(5, inbox.clientBytes(1));
+    try testing.expectEqual(3, inbox.clientBytes(2));
 
     // popIf cherry-picks out of the middle, and has to pay the same toll
     {
@@ -441,12 +477,54 @@ test "Inbox: queued bytes track the payloads" {
             }
         }.f).?;
         defer m.deinit();
+        try testing.expectEqual(2, m.client);
     }
-    try testing.expectEqual(5, inbox.queuedBytes());
+    try testing.expectEqual(5, inbox.clientBytes(1));
+    try testing.expectEqual(0, inbox.clientBytes(2));
 
     {
         const m = inbox.pop().?;
         defer m.deinit();
+        try testing.expectEqual(1, m.client);
     }
-    try testing.expectEqual(0, inbox.queuedBytes());
+    try testing.expectEqual(0, inbox.clientBytes(1));
+}
+
+// A client whose websocket has left can still have messages queued (a sync
+// wait pops its .disconnect ahead of them). They count against its own id
+// until popped, never against the client that comes next.
+test "Inbox: a departed client's queued bytes stay its own" {
+    const arena_pool = &testing.test_app.arena_pool;
+
+    var inbox: Inbox = .init(testing.allocator);
+    defer inbox.deinit();
+
+    {
+        const arena = try arena_pool.acquire(.tiny, "inbox test");
+        inbox.push(arena, 1, .{ .ping = try arena.dupe(u8, "left behind") });
+    }
+    {
+        const arena = try arena_pool.acquire(.tiny, "inbox test");
+        inbox.push(arena, 1, .{ .disconnect = null });
+    }
+    {
+        const m = inbox.popIf(struct {
+            fn f(msg: *Message) bool {
+                return msg.payload == .disconnect;
+            }
+        }.f).?;
+        m.deinit();
+    }
+    {
+        const arena = try arena_pool.acquire(.tiny, "inbox test");
+        inbox.push(arena, 2, .{ .ping = try arena.dupe(u8, "next") });
+    }
+    try testing.expectEqual(11, inbox.clientBytes(1));
+    try testing.expectEqual(4, inbox.clientBytes(2));
+
+    while (inbox.pop()) |m| {
+        m.deinit();
+    }
+    try testing.expectEqual(0, inbox.clientBytes(1));
+    try testing.expectEqual(0, inbox.clientBytes(2));
 }

@@ -46,7 +46,7 @@ pub const TestContext = struct {
     read_buf: [1024 * 32]u8 = undefined,
     bidi_: BiDi = undefined,
     bidi_initialized: bool = false,
-    inbox: Inbox = .{},
+    inbox: Inbox = .init(base.allocator),
     driver: Driver = undefined,
     bidi_socket: posix.socket_t,
     socket: posix.socket_t,

@@ -22,6 +22,7 @@ const lp = @import("lightpanda");
 const uuidv4 = @import("../../id.zig").uuidv4;
 
 const BiDi = @import("BiDi.zig");
+const Inbox = @import("../../Inbox.zig");
 const browsing_context = @import("browsing_context.zig");
 
 const log = lp.log;
@@ -49,7 +50,7 @@ fn close(cmd: *BiDi.Command) !void {
 
     const bidi = cmd.bidi;
     const arena = try bidi.browser.arena_pool.acquire(.tiny, "bidi browser close");
-    bidi.inbox.push(arena, .quit);
+    bidi.inbox.push(arena, Inbox.no_client, .quit);
 }
 
 const ClientWindowInfo = struct {

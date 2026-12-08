@@ -881,7 +881,7 @@ fn upgradeSession(server: *Server, conn: *Connection, req: *Connection.Request) 
         return serveHTTPResponse(server, conn, req, .{ .static = session_busy_response });
     }
 
-    if (worker.link != null) {
+    if (worker.links.first != null) {
         // already joined
         return serveHTTPResponse(server, conn, req, .{ .static = session_connected_response });
     }

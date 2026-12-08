@@ -113,13 +113,16 @@ pub fn onPing(self: *const Driver, body: []const u8) void {
 
 // Worker Thread. The worker is being given a link
 pub fn onLink(self: *const Driver, l: *Link) void {
-    switch (self.impl) {
+    const adopted = switch (self.impl) {
         .bidi => |bidi| bidi.adoptLink(l),
-        .cdp => {
-            // a CDP worker is born with its link and never offered another
-            log.err(self.scope, "unexpected link", .{});
-            l.destroy();
-        },
+        // a CDP worker is born with its link and never takes another
+        .cdp => false,
+    };
+    if (adopted == false) {
+        log.err(self.scope, "unexpected link", .{});
+        // the loop reads it until it has it back
+        l.worker.releaseLink(l);
+        l.destroy();
     }
 }
 

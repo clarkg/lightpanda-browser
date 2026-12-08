@@ -1383,13 +1383,13 @@ test "ScriptManagerBase: waitForImport stops when teardown is pending" {
     try sm.imported_modules.put(sm.allocator, url, .{ .state = .{ .loading = script } });
     sm.async_scripts.append(&script.node);
 
-    var inbox: Inbox = .{};
+    var inbox: Inbox = .init(testing.allocator);
     defer inbox.deinit();
     client.test_inbox = &inbox;
     defer client.test_inbox = null;
 
     const message_arena = try client.arena_pool.acquire(.tiny, "test teardown message");
-    inbox.push(message_arena, .{ .cdp = .{
+    inbox.push(message_arena, Inbox.no_client, .{ .cdp = .{
         .raw = try message_arena.dupe(u8, "{}"),
         .input = .{ .method = "Target.disposeBrowserContext" },
     } });

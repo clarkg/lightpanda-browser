@@ -84,6 +84,14 @@ http_connection_pool: Connection.Pool,
 workers: DoublyLinkedList,
 worker_pool: Worker.Pool,
 
+// The next websocket's number, see Inbox.ClientId.
+next_client_id: Inbox.ClientId,
+
+// Links beyond each worker's first. A worker counts as one connection whether
+// it has a link or not (an HTTP session can have none), so only these add to
+// it.
+extra_links: usize,
+
 // HTTP sessions by id, what /session/{id} resolves. Sized to the pool at
 // init, so no allocation per request.
 sessions: std.AutoHashMapUnmanaged([36]u8, *Worker),
@@ -221,6 +229,8 @@ pub fn init(app: *App, address: Address) !*Server {
         .max_connections = max_connections,
         .workers = .{},
         .worker_pool = worker_pool,
+        .next_client_id = 1,
+        .extra_links = 0,
         .sessions = sessions,
         .idle_sessions = .{},
         .session_timeout_ms = config.httpSessionTimeout(),
@@ -334,13 +344,15 @@ fn runOnce(self: *Server) bool {
             .accept => pending_accept = true,
             .read_write => |rw| switch (rw.target) {
                 .http => |conn| http.processEvent(self, conn, rw, now),
-                .worker => |worker| self.processWebSocketEvent(worker, rw),
+                .link => |link| self.processWebSocketEvent(link, rw),
             },
             .signal => pending_signal = true,
             .shutdown => pending_shutdown = true,
         }
     }
 
+    // Worker requests wait for the whole batch: once a release is answered
+    // the worker frees the link, which an event above may name.
     // signal first: a worker that released frees a slot the accept can use.
     if (pending_signal) {
         self.drainWorkerQueue(now);
@@ -452,7 +464,7 @@ fn setSocketOption(socket: posix.socket_t, level: i32, option: u32, value: anyty
 }
 
 fn liveConnections(self: *const Server) usize {
-    return self.http_connection_pool.live + self.worker_pool.live;
+    return self.http_connection_pool.live + self.worker_pool.live + self.extra_links;
 }
 
 // We want to accept a connection, but have reached the connection limit. See
@@ -479,37 +491,32 @@ fn saturated(self: *Server) !void {
     self.listener_paused = true;
 }
 
-fn processWebSocketEvent(self: *Server, worker: *Worker, rw: IOEvent.ReadWrite) void {
-    if (worker.monitored == false) {
+fn processWebSocketEvent(self: *Server, link: *Link, rw: IOEvent.ReadWrite) void {
+    if (link.monitored == false) {
         // only monitorLink puts a websocket in the poll set; an unmonitored
-        // slot has no business here.
+        // link has no business here.
         return;
     }
 
-    const link = worker.link orelse {
-        lp.assert(false, "Server.processWebSocketEvent link", .{});
-        unreachable;
-    };
-
     if (rw.readable) {
         const read = link.readAvailable(WS_READ_BUDGET) catch |err| switch (err) {
-            error.Closed => return self.dropWebSocket(worker, null, true), // peer EOF
+            error.Closed => return self.dropWebSocket(link, null, true), // peer EOF
             // read error or fatal framing error: the worker doesn't know, so notify
-            else => return self.dropWebSocket(worker, err, true),
+            else => return self.dropWebSocket(link, err, true),
         };
         if (read.pushed) {
             // before the attach there's nobody to wake; the first tick drains
-            if (worker.driver) |driver| {
+            if (link.worker.driver) |driver| {
                 driver.wakeup();
             }
         }
         if (read.keep == false) {
             // Close frame consumed: the framer already pushed .close, the
             // worker will reply and let go of the link itself.
-            return self.dropWebSocket(worker, null, false);
+            return self.dropWebSocket(link, null, false);
         }
     } else if (rw.hangup) {
-        return self.dropWebSocket(worker, null, true);
+        return self.dropWebSocket(link, null, true);
     }
 }
 
@@ -541,17 +548,19 @@ pub fn upgradeConnection(self: *Server, conn: *Connection, protocol: Driver.Prot
 pub fn attachConnection(self: *Server, worker: *Worker, conn: *Connection) void {
     self.detachConnection(conn); // removes from the loop, will get re-added
 
-    lp.assert(worker.link == null, "Server.deliverLink held", .{});
     const link = Link.create(self.app, conn.socket, worker.protocol, &worker.inbox) catch |err| {
+        // the socket is closed and nothing is counted
         log.err(.serve, "link create", .{ .err = err });
         return;
     };
 
+    self.addLink(worker, link);
     // precedes anything read off the socket
-    self.push(worker, .{ .link = link });
-    worker.link = link;
+    self.push(worker, link.client, .{ .link = link });
     self.clearIdle(worker);
-    self.monitorLink(worker);
+    // a failure here pushes .disconnect: the worker adopts the link and then
+    // hands it back
+    self.monitorLink(link);
 }
 
 fn detachConnection(self: *Server, conn: *Connection) void {
@@ -574,6 +583,7 @@ pub fn spawnWorker(self: *Server, protocol: Driver.Protocol, origin: Worker.Orig
         .node = .{},
         .server = self,
         .protocol = protocol,
+        .inbox = .init(self.app.allocator),
         .session_id = switch (origin) {
             .socket => null,
             .session => |session| session.id,
@@ -608,7 +618,7 @@ pub fn findSession(self: *Server, id: *const [36]u8) ?*Worker {
 // Ends an HTTP session: DELETE /session/{id}, or the idle reaper.
 pub fn quitSession(self: *Server, worker: *Worker) void {
     self.forgetSession(worker);
-    self.push(worker, .quit);
+    self.push(worker, Inbox.no_client, .quit);
     if (worker.driver) |driver| {
         // the message is in the inbox before the flag is observed
         driver.browser.env.requestTerminate();
@@ -635,7 +645,7 @@ pub fn parkRequest(self: *Server, worker: *Worker, conn: *Connection, keepalive:
     // a session with a command in flight isn't idle, whatever its link
     self.clearIdle(worker);
     // the command lives in arena, which the message now owns
-    worker.inbox.push(arena, .{ .bidi_http = command });
+    worker.inbox.push(arena, Inbox.no_client, .{ .bidi_http = command });
     if (worker.driver) |driver| {
         driver.wakeup();
     }
@@ -652,29 +662,49 @@ fn deliverResponse(self: *Server, worker: *Worker, response: Connection.Writing.
     };
     worker.http_request = null;
     http.resumeParked(self, parked.conn, parked.keepalive, .{ .pooled = response }, now);
-    if (worker.link == null) {
+    if (worker.links.first == null) {
         self.markIdle(worker, now);
     }
 }
 
 // Into the worker's mailbox.
-fn push(self: *Server, worker: *Worker, payload: Inbox.Message.Payload) void {
+fn push(self: *Server, worker: *Worker, client: Inbox.ClientId, payload: Inbox.Message.Payload) void {
     const arena = self.app.arena_pool.acquire(.tiny, "worker push") catch |err| switch (err) {
         error.OutOfMemory => @panic("OOM"),
     };
-    worker.inbox.push(arena, payload);
+    worker.inbox.push(arena, client, payload);
     if (worker.driver) |driver| {
         driver.wakeup();
     }
 }
 
-fn monitorLink(self: *Server, worker: *Worker) void {
-    self.io_engine.monitorWebSocket(worker) catch |err| {
+// The link is the worker's, and counted, until the worker hands it back
+// (releaseLink, releaseWorker).
+fn addLink(self: *Server, worker: *Worker, link: *Link) void {
+    link.client = self.next_client_id;
+    self.next_client_id += 1;
+    link.worker = worker;
+    if (worker.links.first != null) {
+        self.extra_links += 1;
+    }
+    worker.links.append(&link.server_node);
+}
+
+fn removeLink(self: *Server, worker: *Worker, link: *Link) void {
+    self.unmonitorLink(link);
+    worker.links.remove(&link.server_node);
+    if (worker.links.first != null) {
+        self.extra_links -= 1;
+    }
+}
+
+fn monitorLink(self: *Server, link: *Link) void {
+    self.io_engine.monitorWebSocket(link) catch |err| {
         log.err(.serve, "ws monitor", .{ .err = err });
         // never monitored, so this only tells the worker
-        return self.dropWebSocket(worker, err, true);
+        return self.dropWebSocket(link, err, true);
     };
-    worker.monitored = true;
+    link.monitored = true;
 }
 
 fn drainWorkerQueue(self: *Server, now: u64) void {
@@ -685,7 +715,7 @@ fn drainWorkerQueue(self: *Server, now: u64) void {
     for (self.worker_drain.items) |request| {
         switch (request.op) {
             .attach => |attach| self.attachWorker(request.worker, attach.driver, attach.link, now),
-            .release_link => |notify| self.releaseLink(request.worker, notify, now),
+            .release_link => |release| self.releaseLink(request.worker, release.link, release.notify, now),
             .release => |notify| self.releaseWorker(request.worker, notify, now),
             .respond => |response| self.deliverResponse(request.worker, response, now),
         }
@@ -712,19 +742,16 @@ fn attachWorker(self: *Server, worker: *Worker, driver: Driver, link: ?*Link, no
     // The worker's own link (cdp, bidi-only); an HTTP session's may already
     // be here, delivered while the worker was starting up.
     if (link) |l| {
-        lp.assert(worker.link == null, "Server.attachWorker link", .{});
-        worker.link = l;
-        self.monitorLink(worker);
+        self.addLink(worker, l);
+        self.monitorLink(l);
     }
 
     if (self.shutdown_begun) {
         driver.shutdown();
-        if (worker.link) |l| {
-            l.shutdown();
-        }
+        worker.shutdownLinks();
     }
 
-    if (worker.link == null) {
+    if (worker.links.first == null) {
         // This is an HTTP session, we need to watch it and reap it if it
         // stays idle too long.
         self.markIdle(worker, now);
@@ -770,17 +797,19 @@ fn forgetSession(self: *Server, worker: *Worker) void {
     }
 }
 
-fn releaseLink(self: *Server, worker: *Worker, notify: *std.Io.Event, now: u64) void {
-    self.unmonitorLink(worker);
-    worker.link = null;
-    self.markIdle(worker, now);
+fn releaseLink(self: *Server, worker: *Worker, link: *Link, notify: *std.Io.Event, now: u64) void {
+    self.removeLink(worker, link);
+    if (worker.links.first == null) {
+        self.markIdle(worker, now);
+    }
     // The worker is free to destroy the link from here.
     notify.set(lp.io);
 }
 
 fn releaseWorker(self: *Server, worker: *Worker, notify: *std.Io.Event, now: u64) void {
-    self.unmonitorLink(worker);
-    worker.link = null;
+    while (worker.links.first) |node| {
+        self.removeLink(worker, @fieldParentPtr("server_node", node));
+    }
     if (worker.http_request) |parked| {
         // the worker stopped without answering (DELETE, shutdown, a failed init)
         worker.http_request = null;
@@ -791,10 +820,10 @@ fn releaseWorker(self: *Server, worker: *Worker, notify: *std.Io.Event, now: u64
     notify.set(lp.io);
 }
 
-fn unmonitorLink(self: *Server, worker: *Worker) void {
-    if (worker.monitored) {
-        worker.monitored = false;
-        self.io_engine.remove(worker.link.?.socket);
+fn unmonitorLink(self: *Server, link: *Link) void {
+    if (link.monitored) {
+        link.monitored = false;
+        self.io_engine.remove(link.socket);
     }
 }
 
@@ -816,16 +845,17 @@ fn releaseWorkerSlot(self: *Server, worker: *Worker) void {
 // unlike close above, this stops the polling on the socket and, optionally,
 // informs the Worker that it should let go of the link. Ultimately, when it
 // does, releaseLink or releaseWorker above will be called.
-fn dropWebSocket(self: *Server, worker: *Worker, err: ?anyerror, notify: bool) void {
+fn dropWebSocket(self: *Server, link: *Link, err: ?anyerror, notify: bool) void {
     // only turned on in monitorLink, so it'll never be turned on again
-    // until the worker has released this link
-    self.unmonitorLink(worker);
+    // for this link
+    self.unmonitorLink(link);
 
     if (notify) {
         // Some closes the drivers knows about, some it doesn't. But the driver
         // is always the final authority on cleanup, so we always inform it of
         // the close.
-        self.push(worker, .{ .disconnect = err });
+        const worker = link.worker;
+        self.push(worker, link.client, .{ .disconnect = err });
         if (worker.driver) |driver| {
             if (driver.connectionScoped()) {
                 // nobody is left to hear the result of whatever is running;
@@ -856,9 +886,7 @@ fn beginShutdown(self: *Server) void {
         // not attached yet: attachWorker terminates it on arrival
         const driver = worker.driver orelse continue;
         driver.shutdown();
-        if (worker.link) |link| {
-            link.shutdown();
-        }
+        worker.shutdownLinks();
     }
 }
 
@@ -924,7 +952,7 @@ pub const IOEvent = union(enum) {
 
     pub const ReadWrite = struct {
         target: union(enum) {
-            worker: *Worker,
+            link: *Link,
             http: *Connection,
         },
         hangup: bool,
@@ -1014,7 +1042,7 @@ const EPoll = struct {
     // surfaces as a write error instead.
     const WRITE_EVENTS = linux.EPOLL.OUT;
 
-    // Poll data carries the owner: an http Connection as-is, a Worker with
+    // Poll data carries the owner: an http Connection as-is, a Link with
     // the low bit set (both are word-aligned, so the bit is free).
     const WS_TAG: usize = 1;
 
@@ -1026,12 +1054,12 @@ const EPoll = struct {
         return sys_net.epoll_ctl(self.fd, linux.EPOLL.CTL_ADD, conn.socket, &event);
     }
 
-    fn monitorWebSocket(self: *const EPoll, worker: *Worker) !void {
+    fn monitorWebSocket(self: *const EPoll, link: *Link) !void {
         var event = linux.epoll_event{
-            .data = .{ .ptr = @intFromPtr(worker) | WS_TAG },
+            .data = .{ .ptr = @intFromPtr(link) | WS_TAG },
             .events = READ_EVENTS,
         };
-        return sys_net.epoll_ctl(self.fd, linux.EPOLL.CTL_ADD, worker.link.?.socket, &event);
+        return sys_net.epoll_ctl(self.fd, linux.EPOLL.CTL_ADD, link.socket, &event);
     }
 
     pub fn waitWritable(self: *const EPoll, conn: *Connection) !void {
@@ -1089,7 +1117,7 @@ const EPoll = struct {
                         .target = if (nptr & WS_TAG == 0)
                             .{ .http = @ptrFromInt(nptr) }
                         else
-                            .{ .worker = @ptrFromInt(nptr & ~WS_TAG) },
+                            .{ .link = @ptrFromInt(nptr & ~WS_TAG) },
                         .readable = flags & linux.EPOLL.IN != 0,
                         .writable = flags & linux.EPOLL.OUT != 0,
                         .hangup = flags & (linux.EPOLL.RDHUP | linux.EPOLL.HUP | linux.EPOLL.ERR) != 0,
@@ -1109,7 +1137,7 @@ const KQueue = struct {
     const EVFILT = std.c.EVFILT;
     const Kevent = std.c.Kevent;
 
-    // Poll data carries the owner: an http Connection as-is, a Worker with
+    // Poll data carries the owner: an http Connection as-is, a Link with
     // the low bit set (both are word-aligned, so the bit is free).
     const WS_TAG: usize = 1;
 
@@ -1165,8 +1193,8 @@ const KQueue = struct {
         return self.monitor(conn.socket, EVFILT.READ, @intFromPtr(conn));
     }
 
-    fn monitorWebSocket(self: *const KQueue, worker: *Worker) !void {
-        return self.monitor(worker.link.?.socket, EVFILT.READ, @intFromPtr(worker) | WS_TAG);
+    fn monitorWebSocket(self: *const KQueue, link: *Link) !void {
+        return self.monitor(link.socket, EVFILT.READ, @intFromPtr(link) | WS_TAG);
     }
 
     // A socket only ever has one of the two filters registered, so flipping is
@@ -1276,7 +1304,7 @@ const KQueue = struct {
                             .target = if (nptr & WS_TAG == 0)
                                 .{ .http = @ptrFromInt(nptr) }
                             else
-                                .{ .worker = @ptrFromInt(nptr & ~WS_TAG) },
+                                .{ .link = @ptrFromInt(nptr & ~WS_TAG) },
                             .readable = event.filter == EVFILT.READ,
                             .writable = event.filter == EVFILT.WRITE,
                             // EV_EOF on a read filter can still come with buffered
@@ -1304,17 +1332,17 @@ pub const Worker = struct {
     // The worker's mailbox, how the loop talks to it. Alive from spawn, so
     // the loop can push before the worker has attached (it drains on its
     // first tick); deinit'd with the slot, after the worker released it.
-    inbox: Inbox = .{},
+    inbox: Inbox,
 
     // null until the worker thread attaches
     driver: ?Driver = null,
 
-    // The WebSocket connection, null for HTTP sessions (which can be upgraded
-    // in which case the link is set)
-    link: ?*Link = null,
-
-    // whether link's socket is in the poll set. Makes sure we don't double-remove
-    monitored: bool = false,
+    // The WebSocket connections, of Link.server_node, from the loop taking
+    // one until the worker hands it back. Empty for an HTTP session between
+    // connections. At most one today: a CDP worker is born with its link and
+    // refuses another (Driver.onLink), and an HTTP session takes a new one
+    // only once the last is back (http.upgradeSession).
+    links: DoublyLinkedList = .{},
 
     // HTTP WebDriver session id, null for cdp and bidi-only workers.
     session_id: ?[36]u8 = null,
@@ -1382,10 +1410,27 @@ pub const Worker = struct {
     };
 
     pub fn linkDropping(self: *const Worker) bool {
-        // There's a window where the loop has stopped reading the link but the
+        // There's a window where the loop has stopped reading a link but the
         // worker hasn't handed it back yet. A driver that tries to re-establish
         // the link will get an error and will have to retry.
-        return self.monitored == false and self.link != null;
+        var node = self.links.first;
+        while (node) |n| : (node = n.next) {
+            const link: *const Link = @fieldParentPtr("server_node", n);
+            if (link.monitored == false) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Loop. Closes the read side of every link; the worker can still send
+    // (e.g. a close frame).
+    fn shutdownLinks(self: *const Worker) void {
+        var node = self.links.first;
+        while (node) |n| : (node = n.next) {
+            const link: *Link = @fieldParentPtr("server_node", n);
+            link.shutdown();
+        }
     }
 
     // -- Worker thread from here down --
@@ -1456,12 +1501,13 @@ pub const Worker = struct {
         notify.waitUncancelable(lp.io);
     }
 
-    // Worker -> loop: the worker is dropping its link but carrying on
-    // (a HTTP session whose BiDi client went away). Blocks until the
-    // loop has stopped reading from it, so the caller can destroy it.
-    pub fn releaseLink(self: *Worker) void {
+    // Worker -> loop: the worker is dropping one of its links but carrying
+    // on (a HTTP session whose BiDi client went away, a link it refuses).
+    // Blocks until the loop has stopped reading from it, so the caller can
+    // destroy it.
+    pub fn releaseLink(self: *Worker, link: *Link) void {
         var notify: std.Io.Event = .unset;
-        self.notifyLoop(.{ .release_link = &notify });
+        self.notifyLoop(.{ .release_link = .{ .link = link, .notify = &notify } });
         notify.waitUncancelable(lp.io);
     }
 
@@ -1487,7 +1533,7 @@ const WorkerRequest = struct {
 
     const Op = union(enum) {
         release: *std.Io.Event,
-        release_link: *std.Io.Event,
+        release_link: struct { link: *Link, notify: *std.Io.Event },
         attach: struct { driver: Driver, link: ?*Link },
         respond: Connection.Writing.Pooled,
     };

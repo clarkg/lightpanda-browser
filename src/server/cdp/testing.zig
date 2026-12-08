@@ -48,7 +48,7 @@ pub const TestContext = struct {
     read_buf: [1024 * 32]u8 = undefined,
     cdp_: CDP = undefined,
     cdp_initialized: bool = false,
-    inbox: Inbox = .{},
+    inbox: Inbox = .init(base.allocator),
     driver: Driver = undefined,
     cdp_socket: posix.socket_t,
     socket: posix.socket_t,
@@ -149,7 +149,7 @@ pub const TestContext = struct {
         const input = try json_input.parseLeaky(CDP.InputMessage, arena.allocator(), &raw, .{
             .ignore_unknown_fields = true,
         });
-        self.inbox.push(arena, .{ .cdp = .{ .raw = raw, .input = input } });
+        self.inbox.push(arena, Inbox.no_client, .{ .cdp = .{ .raw = raw, .input = input } });
     }
 
     pub fn expectSentCount(self: *TestContext, expected: usize) !void {

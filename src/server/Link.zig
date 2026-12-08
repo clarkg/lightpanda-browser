@@ -27,6 +27,7 @@ const repeat = @import("../string.zig").repeat;
 
 const WS = @import("WS.zig");
 const CDP = @import("cdp/CDP.zig");
+const Server = @import("Server.zig");
 const BiDi = @import("bidi/BiDi.zig");
 const Driver = @import("Driver.zig");
 const json_input = @import("json_input.zig");
@@ -35,11 +36,11 @@ const posix = std.posix;
 const Allocator = std.mem.Allocator;
 const ArenaAllocator = std.heap.ArenaAllocator;
 
-// The worker's end of an upgraded connection (the loop's is Server.Worker).
-// Reads/framing happen on the server run loop (readAvailable → inbox); the worker
-// thread is the sole writer (send*). The two sides touch disjoint state
-// (reader+inbox vs send_arena+socket write) so no lock is needed beyond the
-// inbox's own.
+// An upgraded connection, one of its Server.Worker's links. Reads/framing
+// happen on the server run loop (readAvailable → inbox); the worker thread is
+// the sole writer (send*). The two sides touch disjoint state (reader+inbox+
+// the loop's fields below vs send_arena+socket write) so no lock is needed
+// beyond the inbox's own.
 const Link = @This();
 
 // A send that hits WouldBlock waits at most this long for the peer to take
@@ -64,6 +65,18 @@ send_depth: u32,
 send_timeout_ms: i32,
 max_inbox_backlog: usize,
 peer_closed: bool,
+
+// The loop's, set when it adds the link to its worker (Server.addLink): a
+// link the loop hands over has them before the worker pops its .link, and
+// they never change after.
+client: Inbox.ClientId,
+worker: *Server.Worker,
+
+// The loop's: threads worker.links until the worker hands the link back.
+server_node: std.DoublyLinkedList.Node,
+// The loop's: whether the socket is in the poll set. Makes sure we don't
+// double-remove.
+monitored: bool,
 
 pub fn init(
     self: *Link,
@@ -96,6 +109,10 @@ pub fn init(
         .send_timeout_ms = SEND_TIMEOUT_MS,
         .max_inbox_backlog = @as(usize, config.cdpMaxMessageSize()) * INBOX_BACKLOG_MESSAGES,
         .peer_closed = false,
+        .client = Inbox.no_client,
+        .worker = undefined,
+        .server_node = .{},
+        .monitored = false,
     };
 }
 
@@ -231,7 +248,7 @@ pub const Read = struct {
 
 // Server loop. The socket is readable
 pub fn readAvailable(self: *Link, budget: usize) !Read {
-    if (self.inbox.queuedBytes() >= self.max_inbox_backlog) {
+    if (self.inbox.clientBytes(self.client) >= self.max_inbox_backlog) {
         lp.metrics.serve_inbox_backlog.incr();
         return error.InboxBacklog;
     }
@@ -299,13 +316,13 @@ fn handleMessage(self: *Link, msg: WS.Message, pushed: *bool) !bool {
         .ping => {
             const arena = try self.arena_pool.acquire(.tiny, "ws ping");
             errdefer arena.release();
-            self.inbox.push(arena, .{ .ping = try arena.dupe(u8, msg.data) });
+            self.inbox.push(arena, self.client, .{ .ping = try arena.dupe(u8, msg.data) });
             pushed.* = true;
             return true;
         },
         .close => {
             const arena = try self.arena_pool.acquire(.tiny, "ws close");
-            self.inbox.push(arena, .close);
+            self.inbox.push(arena, self.client, .close);
             pushed.* = true;
             return true;
         },
@@ -325,12 +342,12 @@ fn pushCdp(self: *Link, bytes: []const u8, pushed: *bool) !bool {
     const input = json_input.parseLeaky(CDP.InputMessage, arena.allocator(), &raw, .{
         .ignore_unknown_fields = true,
     }) catch {
-        self.inbox.push(arena, .{ .disconnect = error.InvalidJSON });
+        self.inbox.push(arena, self.client, .{ .disconnect = error.InvalidJSON });
         pushed.* = true;
         return false;
     };
 
-    self.inbox.push(arena, .{ .cdp = .{ .raw = raw, .input = input } });
+    self.inbox.push(arena, self.client, .{ .cdp = .{ .raw = raw, .input = input } });
     pushed.* = true;
     return true;
 }
@@ -344,7 +361,7 @@ fn pushBiDi(self: *Link, bytes: []const u8, pushed: *bool) !bool {
 
     var raw: []const u8 = try arena.dupe(u8, bytes);
     const input = try BiDi.parseInput(arena.allocator(), &raw);
-    self.inbox.push(arena, .{ .bidi = .{ .raw = raw, .input = input } });
+    self.inbox.push(arena, self.client, .{ .bidi = .{ .raw = raw, .input = input } });
     pushed.* = true;
     return true;
 }
@@ -373,7 +390,7 @@ test "link: send gives up when the peer stops reading" {
     const flags = try sys_net.fcntl(pair[1], posix.F.GETFL, 0);
     _ = try sys_net.fcntl(pair[1], posix.F.SETFL, flags | nonblocking);
 
-    var inbox: Inbox = .{};
+    var inbox: Inbox = .init(testing.allocator);
     defer inbox.deinit();
 
     var link: Link = undefined;
@@ -448,7 +465,7 @@ test "link: stops reading once its frames back up the worker's inbox" {
     const flags = try sys_net.fcntl(pair[1], posix.F.GETFL, 0);
     _ = try sys_net.fcntl(pair[1], posix.F.SETFL, flags | nonblocking);
 
-    var inbox: Inbox = .{};
+    var inbox: Inbox = .init(testing.allocator);
     defer inbox.deinit();
 
     var link: Link = undefined;

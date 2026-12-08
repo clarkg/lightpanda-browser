@@ -1597,7 +1597,7 @@ test "cdp: disconnect latches so the worker keeps exiting" {
     // since #2510, on shutdown via shutdownLinks.
     {
         const arena = try client.arena_pool.acquire(.tiny, "test disconnect");
-        ctx.inbox.push(arena, .{ .disconnect = null });
+        ctx.inbox.push(arena, Inbox.no_client, .{ .disconnect = null });
     }
 
     // First tick drains the .disconnect and tears the link down.
@@ -1641,7 +1641,7 @@ test "cdp: syncRequest short-circuits after disconnect" {
     // Latch disconnected via a drained disconnect (as above).
     {
         const arena = try client.arena_pool.acquire(.tiny, "test disconnect");
-        ctx.inbox.push(arena, .{ .disconnect = null });
+        ctx.inbox.push(arena, Inbox.no_client, .{ .disconnect = null });
     }
     try testing.expectError(error.ClientDisconnected, client.tick(0));
 

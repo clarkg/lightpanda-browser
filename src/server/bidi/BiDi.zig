@@ -254,18 +254,15 @@ pub fn deinit(self: *BiDi) void {
     self.session_arena.deinit();
 }
 
-// Worker thread, from the inbox: the loop is already reading from it.
-pub fn adoptLink(self: *BiDi, l: *Link) void {
+// Worker thread, from the inbox: the loop is already reading from it. False
+// while we hold another, which the loop never does: it hands one over only
+// once the previous one is back (http.upgradeSession).
+pub fn adoptLink(self: *BiDi, l: *Link) bool {
     if (self.link != null) {
-        // the loop only hands one over once it has seen the previous one
-        // released (Server.Worker.link is null)
-        if (comptime lp.IS_DEBUG) {
-            lp.assert(false, "BiDi.adoptLink held", .{});
-        }
-        l.destroy();
-        return;
+        return false;
     }
     self.link = l;
+    return true;
 }
 
 // Worker thread. The link is gone (peer closed, or the loop dropped it).
@@ -291,7 +288,7 @@ fn releaseLink(self: *BiDi, worker: *Server.Worker) void {
     };
     self.link = null;
     // blocks until the loop has stopped reading from it
-    worker.releaseLink();
+    worker.releaseLink(l);
     l.destroy();
 }
 
