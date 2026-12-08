@@ -5537,3 +5537,55 @@ test "server: a client that stops reading holds the others up once, then is let 
     var drain: [64 * 1024]u8 = undefined;
     while (try posix.read(a.socket, &drain) != 0) {}
 }
+
+// A pauses a parser-blocking script, so its page waits with the script's
+// caller on the stack. B closes another page: the close waits for A's page
+// to go on instead of breaking its wait, so the script runs once A lets it
+// go, and B's page closes after. Chrome closes B's page at once, while A's
+// stays paused (measured, Chrome 158); here a page can't go while another's
+// script is on the stack. B closing A's page itself ends the wait.
+test "server: closing another page doesn't break a page's sync wait" {
+    const Close = enum { close_target, page_close, waiting_page };
+    for ([_]Close{ .close_target, .page_close, .waiting_page }) |close| {
+        errdefer std.debug.print("close: {s}\n", .{@tagName(close)});
+        var lt = try LoopTest.init();
+        defer lt.deinit();
+        var browser = try lt.postBrowser("");
+        var a = try LoopClient.rejoin(&lt, browser.path());
+        defer a.deinit();
+        var b = try LoopClient.open(&lt, browser.path());
+        defer b.deinit();
+
+        var page = try a.newPage("about:blank");
+        var other = try b.newPage("about:blank");
+        (try a.command("Fetch.enable", "{\"patterns\":[{\"urlPattern\":\"*/sync_script.js\"}]}", page.session())).deinit();
+        _ = try a.sendCommand("Page.navigate", "{\"url\":\"http://127.0.0.1:9582/src/browser/tests/cdp/sync_script.html\"}", page.session());
+        const paused = try a.waitEvent("Fetch.requestPaused");
+        defer paused.deinit();
+
+        var params_buf: [128]u8 = undefined;
+        const closing = switch (close) {
+            .close_target => try b.sendCommand("Target.closeTarget", try std.mem.print(&params_buf, "{{\"targetId\":\"{s}\"}}", .{other.target()}), null),
+            .page_close => try b.sendCommand("Page.close", "{}", other.session()),
+            .waiting_page => try b.sendCommand("Target.closeTarget", try std.mem.print(&params_buf, "{{\"targetId\":\"{s}\"}}", .{page.target()}), null),
+        };
+        // the loop queues it, and the wait sees it queued
+        lt.runFor(300);
+
+        const left = switch (close) {
+            .waiting_page => other.target(),
+            .close_target, .page_close => blk: {
+                (try a.command("Fetch.continueRequest", try std.mem.print(&params_buf, "{{\"requestId\":\"{s}\"}}", .{jsonString(paused.value, &.{ "params", "requestId" })}), page.session())).deinit();
+                var buf: [64]u8 = undefined;
+                try testing.expectEqualSlices(u8, "true", try a.evaluate(page.session(), "window.syncScriptRan === true", &buf));
+                break :blk page.target();
+            },
+        };
+        (try b.replyTo(closing)).deinit();
+        const targets = try b.command("Target.getTargets", "{}", null);
+        defer targets.deinit();
+        const infos = targets.value.object.get("result").?.object.get("targetInfos").?.array.items;
+        try testing.expectEqual(1, infos.len);
+        try testing.expectEqualSlices(u8, left, infos[0].object.get("targetId").?.string);
+    }
+}
