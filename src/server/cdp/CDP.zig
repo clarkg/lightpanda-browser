@@ -433,7 +433,7 @@ pub const BrowserContext = struct {
         // session. The target's sessions share its node ids.
         set_child_nodes_sent: std.AutoHashMapUnmanaged(NodeRegistry.Id, void) = .empty,
 
-        pub const Domain = enum { console, dom, log, network, runtime, webmcp };
+        pub const Domain = enum { console, dom, lifecycle, log, network, page, runtime, webmcp };
 
         /// V8 -> this session. Stamp OUR id on responses and events.
         pub fn onInspectorResponse(ctx: *anyopaque, _: u32, msg: []const u8) void {
@@ -826,6 +826,9 @@ pub const BrowserContext = struct {
         }
         if (kv.value.domains.contains(.webmcp)) {
             target.webmcpDisable(kv.value);
+        }
+        if (kv.value.domains.contains(.lifecycle)) {
+            target.lifecycleEventsDisable(kv.value);
         }
         self.destroySession(kv.value);
         return true;

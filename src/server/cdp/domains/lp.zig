@@ -1148,6 +1148,7 @@ test "cdp.lp: handleJavaScriptDialog controls confirm/prompt/alert return values
     defer ctx.deinit();
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-D2", .url = "cdp/dialog.html", .target_id = "FID-000000000X".* });
+    try ctx.processMessage(.{ .id = 99, .method = "Page.enable" });
 
     const frame = (try testing.firstTarget(bc)).mainFrame() orelse unreachable;
     var ls: lp.js.Local.Scope = undefined;

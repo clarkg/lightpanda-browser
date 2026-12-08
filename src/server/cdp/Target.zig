@@ -142,7 +142,6 @@ intercept_drags: bool = false,
 
 security_origin: []const u8 = CDP.URL_BASE,
 secure_context_type: []const u8 = "Secure", // TODO = enum
-page_life_cycle_events: bool = false,
 
 node_registry: NodeRegistry,
 node_search_list: Node.Search.List,
@@ -581,16 +580,21 @@ fn fetchDisable(self: *Target) void {
     self.fetch_session_id = null;
 }
 
-pub fn lifecycleEventsEnable(self: *Target) !void {
-    self.page_life_cycle_events = true;
+// The target listens for the idle and settled notifications while any of its
+// sessions has lifecycle events on.
+pub fn lifecycleEventsEnable(self: *Target, attached: *AttachedSession) !void {
     const notification = self.bc.notification;
     try notification.register(.frame_network_idle, self, onFrameNetworkIdle);
     try notification.register(.frame_network_almost_idle, self, onFrameNetworkAlmostIdle);
     try notification.register(.frame_settled, self, onFrameSettled);
+    attached.domains.insert(.lifecycle);
 }
 
-pub fn lifecycleEventsDisable(self: *Target) void {
-    self.page_life_cycle_events = false;
+pub fn lifecycleEventsDisable(self: *Target, attached: *AttachedSession) void {
+    attached.domains.remove(.lifecycle);
+    if (self.enabled(.lifecycle)) {
+        return;
+    }
     const notification = self.bc.notification;
     notification.unregister(.frame_network_idle, self);
     notification.unregister(.frame_network_almost_idle, self);

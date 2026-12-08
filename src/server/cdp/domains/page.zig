@@ -38,6 +38,7 @@ const Allocator = std.mem.Allocator;
 pub fn processMessage(cmd: *CDP.Command) !void {
     const action = std.meta.stringToEnum(enum {
         enable,
+        disable,
         getFrameTree,
         getNavigationHistory,
         setLifecycleEventsEnabled,
@@ -60,7 +61,8 @@ pub fn processMessage(cmd: *CDP.Command) !void {
     }, cmd.input.action) orelse return error.UnknownMethod;
 
     switch (action) {
-        .enable => return cmd.sendResult(null, .{}),
+        .enable => return enable(cmd),
+        .disable => return disable(cmd),
         .getFrameTree => return getFrameTree(cmd),
         .getNavigationHistory => return getNavigationHistory(cmd),
         .setLifecycleEventsEnabled => return setLifecycleEventsEnabled(cmd),
@@ -81,6 +83,23 @@ pub fn processMessage(cmd: *CDP.Command) !void {
         // chooser ever opens: each of these already holds.
         .setBypassCSP, .bringToFront, .setInterceptFileChooserDialog => return cmd.sendResult(null, .{}),
     }
+}
+
+// Page events go to each session that enabled Page.
+fn enable(cmd: *CDP.Command) !void {
+    if (cmd.attachedSession()) |attached| {
+        attached.domains.insert(.page);
+    }
+    return cmd.sendResult(null, .{});
+}
+
+// As in Chrome, Page.disable turns lifecycle events off too.
+fn disable(cmd: *CDP.Command) !void {
+    if (cmd.attachedSession()) |attached| {
+        attached.domains.remove(.page);
+        attached.target.lifecycleEventsDisable(attached);
+    }
+    return cmd.sendResult(null, .{});
 }
 
 fn getFrameTree(cmd: *CDP.Command) !void {
@@ -114,17 +133,17 @@ fn setLifecycleEventsEnabled(cmd: *CDP.Command) !void {
     })) orelse return error.InvalidParams;
 
     const target = try cmd.target();
+    const attached = cmd.attachedSession() orelse return cmd.sendResult(null, .{});
 
     if (params.enabled == false) {
-        target.lifecycleEventsDisable();
+        target.lifecycleEventsDisable(attached);
         return cmd.sendResult(null, .{});
     }
 
-    // Enable lifecycle events.
-    try target.lifecycleEventsEnable();
+    try target.lifecycleEventsEnable(attached);
 
-    // When we enable lifecycle events, we must dispatch events for all
-    // attached targets.
+    // As in Chrome, the session that asked gets the document's lifecycle so
+    // far, whether or not it enabled Page.
     const frame = target.mainFrame() orelse return error.FrameNotLoaded;
 
     switch (frame._load_state) {
@@ -139,8 +158,8 @@ fn setLifecycleEventsEnabled(cmd: *CDP.Command) !void {
             const loader_id = &id.toLoaderId(frame._loader_id);
 
             const now = lp.datetime.timestamp(.boot);
-            try sendPageLifecycle(target, "DOMContentLoaded", now, frame_id, loader_id);
-            try sendPageLifecycle(target, "load", now, frame_id, loader_id);
+            try sendLifecycleEvent(target, attached.id, "DOMContentLoaded", now, frame_id, loader_id);
+            try sendLifecycleEvent(target, attached.id, "load", now, frame_id, loader_id);
 
             // Dispatch network events only for complete page, ie. w/ real nav
             // done.
@@ -150,13 +169,13 @@ fn setLifecycleEventsEnabled(cmd: *CDP.Command) !void {
                 const http_buffered = http_client.dispatch_count;
                 const total_network_activity = http_active + http_buffered + http_client.intercepted;
                 if (frame._notified_network_almost_idle.check(total_network_activity <= 2)) {
-                    try sendPageLifecycle(target, "networkAlmostIdle", now, frame_id, loader_id);
+                    try sendLifecycleEvent(target, attached.id, "networkAlmostIdle", now, frame_id, loader_id);
                 }
                 if (frame._notified_network_idle.check(total_network_activity == 0)) {
-                    try sendPageLifecycle(target, "networkIdle", now, frame_id, loader_id);
+                    try sendLifecycleEvent(target, attached.id, "networkIdle", now, frame_id, loader_id);
                 }
                 if (frame.checkSettled()) {
-                    try sendPageLifecycle(target, "settled", now, frame_id, loader_id);
+                    try sendLifecycleEvent(target, attached.id, "settled", now, frame_id, loader_id);
                 }
             }
         },
@@ -571,7 +590,7 @@ fn navigateToHistoryEntry(cmd: *CDP.Command) !void {
 pub fn frameNavigate(target: *CDP.Target, event: *const Notification.FrameNavigate) !void {
     // detachTarget could be called, in which case, we still have a frame doing
     // things, but no session.
-    const session_id = target.session_id orelse return;
+    if (target.session_id == null) return;
 
     // Child-frame navigations must not invalidate node IDs owned by other
     // frames. A pending root keeps its old page addressable until frameRemove;
@@ -586,7 +605,6 @@ pub fn frameNavigate(target: *CDP.Target, event: *const Notification.FrameNaviga
     const frame_id = &id.toFrameId(event.frame_id);
     const loader_id = &id.toLoaderId(event.loader_id);
 
-    var cdp = target.cdp;
     const reason_: ?[]const u8 = switch (event.opts.reason) {
         .anchor => "anchorClick",
         .script, .history, .navigation => "scriptInitiated",
@@ -600,33 +618,33 @@ pub fn frameNavigate(target: *CDP.Target, event: *const Notification.FrameNaviga
     };
     if (reason_) |reason| {
         if (event.opts.reason != .initialFrameNavigation) {
-            try cdp.sendEvent("Page.frameScheduledNavigation", .{
+            try target.emit(.page, "Page.frameScheduledNavigation", .{
                 .frameId = frame_id,
                 .delay = 0,
                 .reason = reason,
                 .url = event.url,
-            }, .{ .session_id = session_id });
+            });
         }
-        try cdp.sendEvent("Page.frameRequestedNavigation", .{
+        try target.emit(.page, "Page.frameRequestedNavigation", .{
             .frameId = frame_id,
             .reason = reason,
             .url = event.url,
             .disposition = "currentTab",
-        }, .{ .session_id = session_id });
+        });
     }
 
     // frameStartedNavigating event
-    try cdp.sendEvent("Page.frameStartedNavigating", .{
+    try target.emit(.page, "Page.frameStartedNavigating", .{
         .frameId = frame_id,
         .url = event.url,
         .loaderId = loader_id,
         .navigationType = "differentDocument",
-    }, .{ .session_id = session_id });
+    });
 
     // frameStartedLoading event
-    try cdp.sendEvent("Page.frameStartedLoading", .{
+    try target.emit(.page, "Page.frameStartedLoading", .{
         .frameId = frame_id,
-    }, .{ .session_id = session_id });
+    });
 }
 
 pub fn frameRemove(target: *CDP.Target) void {
@@ -701,32 +719,23 @@ pub fn frameDestroyed(target: *CDP.Target, frame: *const Frame) void {
 }
 
 pub fn frameChildFrameCreated(target: *CDP.Target, event: *const Notification.FrameChildFrameCreated) !void {
-    const session_id = target.session_id orelse return;
+    if (target.session_id == null) return;
 
-    const cdp = target.cdp;
     const frame_id = &id.toFrameId(event.frame_id);
 
-    try cdp.sendEvent("Page.frameAttached", .{
+    try target.emit(.page, "Page.frameAttached", .{
         .frameId = frame_id,
         .parentFrameId = &id.toFrameId(event.parent_id),
-    }, .{ .session_id = session_id });
-
-    if (target.page_life_cycle_events) {
-        try cdp.sendEvent("Page.lifecycleEvent", LifecycleEvent{
-            .name = "init",
-            .frameId = frame_id,
-            .loaderId = &id.toLoaderId(event.loader_id),
-            .timestamp = event.timestamp,
-        }, .{ .session_id = session_id });
-    }
+    });
+    try emitLifecycleEvent(target, "init", event.timestamp, frame_id, &id.toLoaderId(event.loader_id));
 }
 
 pub fn frameChildFrameDetached(target: *CDP.Target, event: *const Notification.FrameChildFrameDetached) !void {
-    const session_id = target.session_id orelse return;
-    try target.cdp.sendEvent("Page.frameDetached", .{
+    if (target.session_id == null) return;
+    try target.emit(.page, "Page.frameDetached", .{
         .frameId = &id.toFrameId(event.frame_id),
         .reason = "remove",
-    }, .{ .session_id = session_id });
+    });
 }
 
 pub fn frameNavigated(arena: Allocator, target: *CDP.Target, event: *const Notification.FrameNavigated) !void {
@@ -755,14 +764,7 @@ pub fn frameNavigated(arena: Allocator, target: *CDP.Target, event: *const Notif
         }, .{});
     }
 
-    if (target.page_life_cycle_events) {
-        try cdp.sendEvent("Page.lifecycleEvent", LifecycleEvent{
-            .name = "init",
-            .frameId = frame_id,
-            .loaderId = loader_id,
-            .timestamp = event.timestamp,
-        }, .{ .session_id = session_id });
-    }
+    try emitLifecycleEvent(target, "init", event.timestamp, frame_id, loader_id);
 
     const reason_: ?[]const u8 = switch (event.opts.reason) {
         .anchor => "anchorClick",
@@ -777,9 +779,9 @@ pub fn frameNavigated(arena: Allocator, target: *CDP.Target, event: *const Notif
     };
 
     if (reason_ != null) {
-        try cdp.sendEvent("Page.frameClearedScheduledNavigation", .{
+        try target.emit(.page, "Page.frameClearedScheduledNavigation", .{
             .frameId = frame_id,
-        }, .{ .session_id = session_id });
+        });
     }
 
     const root_frame = target.mainFrame() orelse return error.FrameNotLoaded;
@@ -806,10 +808,10 @@ pub fn frameNavigated(arena: Allocator, target: *CDP.Target, event: *const Notif
     const frame = target.session.findFrameByFrameId(event.frame_id) orelse return error.FrameNotFound;
 
     // frameNavigated event
-    try cdp.sendEvent("Page.frameNavigated", .{
+    try target.emit(.page, "Page.frameNavigated", .{
         .type = "Navigation",
         .frame = FrameWriter{ .target = target, .frame = frame },
-    }, .{ .session_id = session_id });
+    });
     try target_domain.sendTargetInfoChanged(target, event.frame_id);
 
     {
@@ -898,7 +900,7 @@ pub fn frameNavigated(arena: Allocator, target: *CDP.Target, event: *const Notif
 }
 
 pub fn frameNavigatedWithinDocument(target: *CDP.Target, event: *const Notification.FrameNavigatedWithinDocument) !void {
-    const session_id = target.session_id orelse return;
+    if (target.session_id == null) return;
     const frame_id = &id.toFrameId(event.frame_id);
 
     // Same-document navigation (pushState / replaceState / fragment). The
@@ -906,86 +908,69 @@ pub fn frameNavigatedWithinDocument(target: *CDP.Target, event: *const Notificat
     // frameNavigated — we deliberately do NOT send Runtime.executionContextsCleared
     // or DOM.documentUpdated; doing so would invalidate the client's live
     // execution context ids and break Puppeteer's frame.evaluate().
-    try target.cdp.sendEvent("Page.navigatedWithinDocument", .{
+    try target.emit(.page, "Page.navigatedWithinDocument", .{
         .frameId = frame_id,
         .url = event.url,
         .navigationType = @tagName(event.navigation_type),
-    }, .{ .session_id = session_id });
+    });
     try target_domain.sendTargetInfoChanged(target, event.frame_id);
 }
 
 pub fn frameDOMContentLoaded(target: *CDP.Target, event: *const Notification.FrameDOMContentLoaded) !void {
-    const session_id = target.session_id orelse return;
+    if (target.session_id == null) return;
     const timestamp = event.timestamp;
-    var cdp = target.cdp;
 
-    try cdp.sendEvent(
-        "Page.domContentEventFired",
-        .{ .timestamp = timestamp },
-        .{ .session_id = session_id },
-    );
-
-    if (target.page_life_cycle_events) {
-        const frame_id = &id.toFrameId(event.frame_id);
-        const loader_id = &id.toLoaderId(event.loader_id);
-        try cdp.sendEvent("Page.lifecycleEvent", LifecycleEvent{
-            .timestamp = timestamp,
-            .name = "DOMContentLoaded",
-            .frameId = frame_id,
-            .loaderId = loader_id,
-        }, .{ .session_id = session_id });
-    }
+    try target.emit(.page, "Page.domContentEventFired", .{ .timestamp = timestamp });
+    try emitLifecycleEvent(target, "DOMContentLoaded", timestamp, &id.toFrameId(event.frame_id), &id.toLoaderId(event.loader_id));
 }
 
 pub fn frameLoaded(target: *CDP.Target, event: *const Notification.FrameLoaded) !void {
-    const session_id = target.session_id orelse return;
+    if (target.session_id == null) return;
     const timestamp = event.timestamp;
-    var cdp = target.cdp;
 
     const frame_id = &id.toFrameId(event.frame_id);
 
-    try cdp.sendEvent(
-        "Page.loadEventFired",
-        .{ .timestamp = timestamp },
-        .{ .session_id = session_id },
-    );
+    try target.emit(.page, "Page.loadEventFired", .{ .timestamp = timestamp });
     // The title is usually known by now, not at navigation.
     try target_domain.sendTargetInfoChanged(target, event.frame_id);
 
-    if (target.page_life_cycle_events) {
-        const loader_id = &id.toLoaderId(event.loader_id);
-        try cdp.sendEvent("Page.lifecycleEvent", LifecycleEvent{
-            .timestamp = timestamp,
-            .name = "load",
-            .frameId = frame_id,
-            .loaderId = loader_id,
-        }, .{ .session_id = session_id });
-    }
+    try emitLifecycleEvent(target, "load", timestamp, frame_id, &id.toLoaderId(event.loader_id));
 
-    return cdp.sendEvent("Page.frameStoppedLoading", .{
+    return target.emit(.page, "Page.frameStoppedLoading", .{
         .frameId = frame_id,
-    }, .{ .session_id = session_id });
+    });
 }
 
 pub fn frameNetworkIdle(target: *CDP.Target, event: *const Notification.FrameNetworkIdle) !void {
-    return sendPageLifecycle(target, "networkIdle", event.timestamp, &id.toFrameId(event.frame_id), &id.toLoaderId(event.loader_id));
+    return emitLifecycleEvent(target, "networkIdle", event.timestamp, &id.toFrameId(event.frame_id), &id.toLoaderId(event.loader_id));
 }
 
 pub fn frameNetworkAlmostIdle(target: *CDP.Target, event: *const Notification.FrameNetworkAlmostIdle) !void {
-    return sendPageLifecycle(target, "networkAlmostIdle", event.timestamp, &id.toFrameId(event.frame_id), &id.toLoaderId(event.loader_id));
+    return emitLifecycleEvent(target, "networkAlmostIdle", event.timestamp, &id.toFrameId(event.frame_id), &id.toLoaderId(event.loader_id));
 }
 
 // Puppeteer and Playwright ignore names they don't know, so it is harmless to
 // them and useful through a raw CDP session.
 pub fn frameSettled(target: *CDP.Target, event: *const Notification.FrameSettled) !void {
-    return sendPageLifecycle(target, "settled", event.timestamp, &id.toFrameId(event.frame_id), &id.toLoaderId(event.loader_id));
+    return emitLifecycleEvent(target, "settled", event.timestamp, &id.toFrameId(event.frame_id), &id.toLoaderId(event.loader_id));
 }
 
-fn sendPageLifecycle(target: *CDP.Target, name: []const u8, timestamp: u64, frame_id: []const u8, loader_id: []const u8) !void {
+// As in Chrome, a live lifecycle event goes to each session with both Page
+// and lifecycle events on.
+fn emitLifecycleEvent(target: *CDP.Target, name: []const u8, timestamp: u64, frame_id: []const u8, loader_id: []const u8) !void {
     // detachTarget could be called, in which case, we still have a frame doing
     // things, but no session.
-    const session_id = target.session_id orelse return;
+    if (target.session_id == null) return;
 
+    var it = target.sessionsWith(.lifecycle);
+    while (it.next()) |attached| {
+        if (attached.domains.contains(.page)) {
+            try sendLifecycleEvent(target, attached.id, name, timestamp, frame_id, loader_id);
+        }
+    }
+}
+
+fn sendLifecycleEvent(target: *CDP.Target, session_id: []const u8, name: []const u8, timestamp: u64, frame_id: []const u8, loader_id: []const u8) !void {
     return target.cdp.sendEvent("Page.lifecycleEvent", LifecycleEvent{
         .name = name,
         .frameId = frame_id,
@@ -1021,16 +1006,15 @@ pub fn javascriptDialogOpening(target: *CDP.Target, event: *const Notification.J
         target.pending_dialog_response = null;
     }
 
-    const session_id = target.session_id orelse return;
-    var cdp = target.cdp;
+    if (target.session_id == null) return;
 
-    try cdp.sendEvent("Page.javascriptDialogOpening", .{
+    try target.emit(.page, "Page.javascriptDialogOpening", .{
         .url = event.url,
         .message = event.message,
         .type = event.dialog_type,
         .hasBrowserHandler = false,
         .defaultPrompt = "",
-    }, .{ .session_id = session_id });
+    });
 }
 
 const FrameWriter = struct {
@@ -1788,6 +1772,7 @@ test "cdp.page: lifecycle settled follows load once the page's tracked work is d
     try ctx.processMessage(.{ .id = 2, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
     const bc = &ctx.cdp().browser_context.?;
     const session_id = (try testing.firstTarget(bc)).session_id.?;
+    try ctx.processMessage(.{ .id = 99, .method = "Page.enable", .sessionId = session_id });
     try ctx.processMessage(.{ .id = 3, .method = "Page.setLifecycleEventsEnabled", .sessionId = session_id, .params = .{ .enabled = true } });
 
     // Its load handler fetches, yields, fetches again and renders #settled.
@@ -2134,6 +2119,10 @@ test "cdp.frame: child frame metadata" {
     defer ctx.deinit();
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-FRAME", .url = "cdp/empty_iframe.html", .target_id = "FID-000000000X".* });
+    // Page events go to the sessions that enabled Page: reload to get them.
+    try ctx.processMessage(.{ .id = 98, .method = "Page.enable" });
+    try ctx.processMessage(.{ .id = 99, .method = "Page.reload" });
+    try testing.waitForPage(bc);
     const root = (try testing.firstTarget(bc)).mainFrame() orelse unreachable;
     try testing.expectEqual(1, root.child_frames.items.len);
     const child = root.child_frames.items[0];
@@ -2172,6 +2161,7 @@ test "cdp.frame: frameAttached" {
     defer ctx.deinit();
 
     const bc = try ctx.loadBrowserContext(.{ .url = "hi.html" });
+    try ctx.processMessage(.{ .id = 99, .method = "Page.enable" });
     const parent_id = (try testing.firstTarget(bc)).frame_id.?;
 
     bc.notification.dispatch(.frame_child_frame_created, &.{
@@ -2192,6 +2182,7 @@ test "cdp.frame: frameDetached" {
     defer ctx.deinit();
 
     const bc = try ctx.loadBrowserContext(.{ .session_id = "SID-X", .url = "hi.html" });
+    try ctx.processMessage(.{ .id = 99, .method = "Page.enable" });
     const frame = (try testing.firstTarget(bc)).mainFrame().?;
 
     var ls: js.Local.Scope = undefined;
@@ -2676,6 +2667,7 @@ test "cdp.page: Fetch.failRequest on a script navigation" {
     defer ctx.deinit();
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-FR", .session_id = "SID-FR", .target_id = "TID-FR-0000000".*, .url = "hi.html" });
+    try ctx.processMessage(.{ .id = 99, .method = "Page.enable" });
     const target = try testing.firstTarget(bc);
     const live = target.mainPage() orelse unreachable;
 
@@ -2934,6 +2926,7 @@ test "cdp.frame: navigate answers with errorText when the navigation fails" {
     defer ctx.deinit();
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-NAVF", .url = "hi.html", .target_id = "FID-000000NAVF".* });
+    try ctx.processMessage(.{ .id = 99, .method = "Page.enable" });
 
     try ctx.processMessage(.{
         .id = 52,
@@ -2985,6 +2978,7 @@ test "cdp.frame: a failed script navigation commits an error document" {
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-SNF", .session_id = "SID-SNF", .url = "hi.html", .target_id = "FID-0000000SNF".* });
     const target = try testing.firstTarget(bc);
+    try ctx.processMessage(.{ .id = 99, .method = "Page.enable", .sessionId = "SID-SNF" });
     try ctx.processMessage(.{ .id = 1, .method = "Page.setLifecycleEventsEnabled", .sessionId = "SID-SNF", .params = .{ .enabled = true } });
 
     {
@@ -3285,6 +3279,7 @@ test "cdp.frame: addScriptToEvaluateOnNewDocument" {
     defer ctx.deinit();
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-9", .url = "hi.html", .target_id = "FID-000000000X".* });
+    try ctx.processMessage(.{ .id = 99, .method = "Page.enable" });
 
     {
         // Register a script — should return unique identifier "1"
@@ -3481,6 +3476,7 @@ test "cdp.frame: history.pushState emits Page.navigatedWithinDocument" {
     defer ctx.deinit();
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-9", .url = "hi.html", .target_id = "FID-000000000X".* });
+    try ctx.processMessage(.{ .id = 99, .method = "Page.enable" });
 
     const frame = (try testing.firstTarget(bc)).mainFrame() orelse unreachable;
 
@@ -3507,6 +3503,7 @@ test "cdp.frame: a fragment navigation emits Page.navigatedWithinDocument" {
     defer ctx.deinit();
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-9", .url = "hi.html", .target_id = "FID-000000000X".* });
+    try ctx.processMessage(.{ .id = 99, .method = "Page.enable" });
 
     const frame = (try testing.firstTarget(bc)).mainFrame() orelse unreachable;
 
@@ -3531,6 +3528,7 @@ test "cdp.frame: a same-document history traversal emits Page.navigatedWithinDoc
     defer ctx.deinit();
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-9", .url = "hi.html", .target_id = "FID-000000000X".* });
+    try ctx.processMessage(.{ .id = 99, .method = "Page.enable" });
 
     const frame = (try testing.firstTarget(bc)).mainFrame() orelse unreachable;
 
@@ -3560,6 +3558,7 @@ test "cdp.frame: a fragment navigation to the current URL emits Page.navigatedWi
     defer ctx.deinit();
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-9", .url = "hi.html", .target_id = "FID-000000000X".* });
+    try ctx.processMessage(.{ .id = 99, .method = "Page.enable" });
 
     const frame = (try testing.firstTarget(bc)).mainFrame() orelse unreachable;
 
@@ -3583,6 +3582,7 @@ test "cdp.frame: Page.navigatedWithinDocument precedes navigations from listener
     defer ctx.deinit();
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-9", .url = "hi.html", .target_id = "FID-000000000X".* });
+    try ctx.processMessage(.{ .id = 99, .method = "Page.enable" });
 
     const frame = (try testing.firstTarget(bc)).mainFrame() orelse unreachable;
 

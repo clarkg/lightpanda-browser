@@ -1272,13 +1272,17 @@ test "cdp.target: targetInfoChanged requires setDiscoverTargets" {
     var ctx = try testing.context();
     defer ctx.deinit();
 
-    _ = try ctx.loadBrowserContext(.{ .url = "cdp/accname.html" });
+    const bc = try ctx.loadBrowserContext(.{ .url = "cdp/accname.html" });
+    // A navigation the client sees, where a targetInfoChanged would go.
+    try ctx.processMessage(.{ .id = 1, .method = "Page.enable" });
+    try ctx.processMessage(.{ .id = 2, .method = "Page.reload" });
+    try testing.waitForPage(bc);
+    try ctx.expectSentEvent("Page.loadEventFired", null, .{});
     var i: usize = 0;
     while (try ctx.getSentMessage(i)) |msg| : (i += 1) {
         const method = msg.object.get("method") orelse continue;
         try testing.expect(!std.mem.eql(u8, method.string, "Target.targetInfoChanged"));
     }
-    try testing.expect(i > 0);
 }
 
 test "cdp.target: setAutoAttach with page-exclude filter sends no attachedToTarget" {
@@ -1420,6 +1424,8 @@ test "cdp.target: page events go to the session of their target" {
     try ctx.processMessage(.{ .id = 2, .method = "Network.enable", .sessionId = a.session_id.? });
     try ctx.processMessage(.{ .id = 3, .method = "Network.enable", .sessionId = b.session_id.? });
     try ctx.processMessage(.{ .id = 4, .method = "Runtime.enable", .sessionId = a.session_id.? });
+    try ctx.processMessage(.{ .id = 6, .method = "Page.enable", .sessionId = a.session_id.? });
+    try ctx.processMessage(.{ .id = 7, .method = "Page.enable", .sessionId = b.session_id.? });
 
     try navigateTarget(&ctx, b, 5, "cdp/dom2.html");
 
@@ -1437,7 +1443,9 @@ test "cdp.target: page events go to the session of their target" {
     }
 
     // Page events too.
-    for (try sentEvents(&ctx, "Page.frameNavigated")) |msg| {
+    const navigated = try sentEvents(&ctx, "Page.frameNavigated");
+    try testing.expect(navigated.len > 0);
+    for (navigated) |msg| {
         try testing.expectEqual(b.session_id.?, msg.object.get("sessionId").?.string);
     }
 }
