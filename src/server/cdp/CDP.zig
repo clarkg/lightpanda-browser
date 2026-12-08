@@ -308,8 +308,9 @@ pub fn disconnect(self: *CDP, id: Client.Id) bool {
 // Worker thread. Whether `msg`, queued during sync wait `wait`, ends it. A
 // client's close or disconnect doesn't: its leave runs inside the wait (leave)
 // and hands on what it paused. A teardown ends it only when a live client
-// sends it and it closes a page that waits, in `wait` or a wait around it,
-// whose script or parser is on the stack. Closing another page waits for the
+// sends it and it closes a page that waits, in `wait` or a wait around it:
+// whose script or parser is on the stack, or a Worker's or a removed frame's
+// of that page. Closing another page waits for the
 // wait to end. Chrome closes that page at once (measured, Chrome 158), but
 // here no page can go while another's script runs.
 pub fn interruptsSyncWait(self: *CDP, msg: *const Inbox.Message, wait: *const HttpClient.SyncWait) bool {
@@ -343,7 +344,7 @@ pub fn interruptsSyncWait(self: *CDP, msg: *const Inbox.Message, wait: *const Ht
 
     var it: ?*const HttpClient.SyncWait = wait;
     while (it) |w| : (it = w.outer) {
-        if (target.ownsFrame(w.frame_id)) {
+        if (target.frame_id == w.root_frame_id) {
             return true;
         }
     }

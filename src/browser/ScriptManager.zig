@@ -199,7 +199,7 @@ fn waitForPreload(self: *ScriptManager, url: [:0]const u8) ?*Script {
         const entry = self.preloaded_scripts.getPtr(url) orelse return null;
         switch (entry.state) {
             .loading => {
-                _ = client.tickSync(self.base.owner.frameId(), 200) catch return null;
+                _ = client.tickSync(self.base.owner.httpOwner().root_frame_id, 200) catch return null;
                 continue;
             },
             .done, .failed => |script| {

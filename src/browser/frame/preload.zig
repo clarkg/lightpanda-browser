@@ -167,7 +167,7 @@ pub fn takeStylesheet(frame: *Frame, url: []const u8) TakeResult {
                     client.blockOn(sheet.frame_id, sheet.transfer_id) catch return .none;
                     blocked = sheet.frame_id;
                 }
-                client.tickSync(sheet.frame_id, 200) catch return .none;
+                client.tickSync(frame.page.frame._frame_id, 200) catch return .none;
             },
             .response => {
                 _ = map.remove(url);

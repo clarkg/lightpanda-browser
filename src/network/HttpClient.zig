@@ -812,16 +812,17 @@ pub fn tick(self: *Client, timeout_ms: u32) !bool {
     return self._tick(timeout_ms, .all);
 }
 
-// A frame whose script or parser waits on the network, with the waits it
-// runs inside.
+// A page whose script or parser waits on the network, with the waits it
+// runs inside. By the page's root frame, which the requests of its Workers
+// and of its removed frames name too.
 pub const SyncWait = struct {
-    frame_id: u32,
+    root_frame_id: u32,
     outer: ?*const SyncWait,
 };
 
-// One turn of a sync wait for `frame_id`.
-pub fn tickSync(self: *Client, frame_id: u32, timeout_ms: u32) !void {
-    const wait: SyncWait = .{ .frame_id = frame_id, .outer = self.sync_wait };
+// One turn of a sync wait for the page of `root_frame_id`.
+pub fn tickSync(self: *Client, root_frame_id: u32, timeout_ms: u32) !void {
+    const wait: SyncWait = .{ .root_frame_id = root_frame_id, .outer = self.sync_wait };
     self.sync_wait = &wait;
     defer self.sync_wait = wait.outer;
 
@@ -3117,7 +3118,7 @@ pub const Transfer = struct {
         // A parser can start another blocking script/style fetch while unwinding
         // a previous interrupted fetch. The first tickSync below would fail
         // anyway; bail before submitting and notifying CDP.
-        if (client.hasPendingTeardown(&.{ .frame_id = self.req.frame_id, .outer = client.sync_wait })) {
+        if (client.hasPendingTeardown(&.{ .root_frame_id = self.req.root_frame_id, .outer = client.sync_wait })) {
             self.deinit();
             return error.SyncWaitInterrupted;
         }
@@ -3156,7 +3157,7 @@ pub const Transfer = struct {
         try self.submit();
 
         while (sync_ctx.completion == .in_progress) {
-            client.tickSync(frame_id, 200) catch |err| {
+            client.tickSync(req.root_frame_id, 200) catch |err| {
                 if (sync_ctx.completion == .in_progress) {
                     // tick failed for a reason unrelated to our transfer: OOM,
                     // client disconnect, or a queued teardown command (which
