@@ -1831,3 +1831,71 @@ test "cdp.dom: getBoxModel of a text node" {
     try ctx.processMessage(.{ .id = 3, .method = "DOM.getBoxModel", .params = .{ .nodeId = comment.id } });
     try ctx.expectSentError(-32000, "Could not compute box model.", .{ .id = 3 });
 }
+
+// As in Chrome, DOM.setChildNodes goes to the session that asked for the
+// nodes, and each session is sent a node's children once.
+test "cdp.dom: setChildNodes goes to the session that asked" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-SCN", .url = "cdp/dom1.html", .target_id = "FID-0000000SCN".*, .session_id = "SID-PRIMARY" });
+    const target = try testing.firstTarget(bc);
+    _ = try bc.attachSession(target, "SID-AUX", null);
+    const document_node = try target.node_registry.register(target.mainFrame().?.document.asNode());
+
+    // The second session asks for a <p>: it gets the path to it.
+    try ctx.processMessage(.{ .id = 1, .method = "DOM.querySelector", .sessionId = "SID-AUX", .params = .{ .nodeId = document_node.id, .selector = "p" } });
+    try testing.expectEqual(0, try ctx.countSentEvents("DOM.setChildNodes", "SID-PRIMARY"));
+    const path = try ctx.countSentEvents("DOM.setChildNodes", "SID-AUX");
+    try testing.expect(path > 0);
+
+    // The first asks for the same <p>: it gets the same path, sent to it.
+    try ctx.processMessage(.{ .id = 2, .method = "DOM.querySelector", .sessionId = "SID-PRIMARY", .params = .{ .nodeId = document_node.id, .selector = "p" } });
+    try testing.expectEqual(path, try ctx.countSentEvents("DOM.setChildNodes", "SID-PRIMARY"));
+    try testing.expectEqual(path, try ctx.countSentEvents("DOM.setChildNodes", "SID-AUX"));
+
+    // Children asked for by one session go to it alone.
+    try ctx.processMessage(.{ .id = 3, .method = "DOM.requestChildNodes", .sessionId = "SID-AUX", .params = .{ .nodeId = document_node.id } });
+    try ctx.expectSentResult(null, .{ .id = 3, .session_id = "SID-AUX" });
+    try testing.expectEqual(path + 1, try ctx.countSentEvents("DOM.setChildNodes", "SID-AUX"));
+    try testing.expectEqual(path, try ctx.countSentEvents("DOM.setChildNodes", "SID-PRIMARY"));
+}
+
+// As in Chrome, DOM.documentUpdated goes to each session with DOM on:
+// one that sent DOM.enable, or DOM.getDocument, until it sends DOM.disable.
+test "cdp.dom: documentUpdated goes to each session with DOM on" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-DU", .url = "cdp/dom1.html", .target_id = "FID-00000000DU".*, .session_id = "SID-PRIMARY" });
+    const target = try testing.firstTarget(bc);
+    _ = try bc.attachSession(target, "SID-AUX", null);
+
+    // Only the second session enables DOM.
+    try ctx.processMessage(.{ .id = 1, .method = "DOM.enable", .sessionId = "SID-AUX" });
+    try navigate(&ctx, target, 2, "?aux");
+    try testing.expectEqual(1, try ctx.countSentEvents("DOM.documentUpdated", "SID-AUX"));
+    try testing.expectEqual(0, try ctx.countSentEvents("DOM.documentUpdated", "SID-PRIMARY"));
+
+    // The first asks for the document, which turns DOM on for it.
+    try ctx.processMessage(.{ .id = 3, .method = "DOM.getDocument", .sessionId = "SID-PRIMARY" });
+    try navigate(&ctx, target, 4, "?both");
+    try testing.expectEqual(2, try ctx.countSentEvents("DOM.documentUpdated", "SID-AUX"));
+    try testing.expectEqual(1, try ctx.countSentEvents("DOM.documentUpdated", "SID-PRIMARY"));
+
+    // The second disables it. The first keeps getting it.
+    try ctx.processMessage(.{ .id = 5, .method = "DOM.disable", .sessionId = "SID-AUX" });
+    try ctx.expectSentResult(null, .{ .id = 5, .session_id = "SID-AUX" });
+    try navigate(&ctx, target, 6, "?primary");
+    try testing.expectEqual(2, try ctx.countSentEvents("DOM.documentUpdated", "SID-AUX"));
+    try testing.expectEqual(2, try ctx.countSentEvents("DOM.documentUpdated", "SID-PRIMARY"));
+}
+
+// Navigates the target to cdp/dom1.html plus `query` from its first session.
+fn navigate(ctx: *testing.TestContext, target: *CDP.Target, msg_id: usize, comptime query: []const u8) !void {
+    try ctx.processMessage(.{ .id = msg_id, .method = "Page.navigate", .sessionId = target.session_id.?, .params = .{
+        .url = "http://127.0.0.1:9582/src/browser/tests/cdp/dom1.html" ++ query,
+    } });
+    var runner = target.session.runner(.{});
+    try runner.waitForFrame(target.frame_id.?, 2000, .{ .until = .done });
+}
