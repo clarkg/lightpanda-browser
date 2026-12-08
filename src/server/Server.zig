@@ -4339,3 +4339,85 @@ test "server: HTTP session survives each way its websocket can end" {
     defer if (res.cleanup_fragment) c.reader.cleanup();
     try testing.expect(std.mem.find(u8, res.data, "\"url\":\"about:blank\"") != null);
 }
+
+// No route offers a CDP worker a second link, so this does what an upgrade
+// would. The worker refuses it (Driver.onLink) and hands it back, and until
+// then the loop counts it as a socket of its own.
+test "server: a CDP worker hands back a second link" {
+    testing.expectLog(&.{.cdp});
+
+    var lt = try LoopTest.init();
+    defer lt.deinit();
+
+    var ws = try LoopClient.open(&lt, "/");
+    defer ws.deinit();
+    {
+        const version = try ws.call(1, "{\"id\":1,\"method\":\"Browser.getVersion\"}");
+        defer version.deinit();
+    }
+    const worker: *Worker = @fieldParentPtr("node", lt.server.workers.first.?);
+
+    const second, const conn = try lt.accept();
+    defer sys_net.close(second);
+    try testing.expectEqual(2, lt.server.liveConnections());
+    lt.server.attachConnection(worker, conn);
+    // what serving the upgrade does next (http.recycle)
+    lt.server.http_connection_pool.release(conn);
+    // one worker, two sockets
+    try testing.expectEqual(2, lt.server.liveConnections());
+
+    // the worker closes it once the loop has it back
+    try lt.runUntilReadable(second);
+    var buf: [16]u8 = undefined;
+    try testing.expectEqual(0, try posix.read(second, &buf));
+    try testing.expectEqual(1, lt.server.liveConnections());
+
+    // and keeps serving its own
+    const version = try ws.call(2, "{\"id\":2,\"method\":\"Browser.getVersion\"}");
+    defer version.deinit();
+}
+
+// Monitoring is the one step that can fail after the .link push. The worker
+// adopts the link, hands it back and closes it, so nothing stays open or
+// counted, and the session takes its next websocket.
+test "server: a websocket the loop can't poll goes back to its session" {
+    // epoll refuses /dev/null
+    if (comptime builtin.target.os.tag != .linux) {
+        return error.SkipZigTest;
+    }
+    testing.expectLog(&.{.serve});
+
+    var lt = try LoopTest.init();
+    defer lt.deinit();
+
+    const session_id = try lt.postSession();
+    const worker: *Worker = @fieldParentPtr("node", lt.server.workers.first.?);
+
+    const fd = std.c.open("/dev/null", .{ .ACCMODE = .RDWR, .CLOEXEC = true });
+    try testing.expect(fd >= 0);
+    const conn = try lt.server.http_connection_pool.acquire();
+    conn.socket = fd;
+    lt.server.http_connections.append(&conn.node);
+    lt.server.attachConnection(worker, conn);
+    // what serving the upgrade does next (http.recycle)
+    lt.server.http_connection_pool.release(conn);
+
+    var proc_buf: [32]u8 = undefined;
+    const proc_path = try std.fmt.bufPrintSentinel(&proc_buf, "/proc/self/fd/{d}", .{fd}, 0);
+    for (0..2000) |_| {
+        var target_buf: [64]u8 = undefined;
+        const n = std.c.readlink(proc_path, &target_buf, target_buf.len);
+        if (n < 0 or !std.mem.eql(u8, target_buf[0..@intCast(n)], "/dev/null")) {
+            break;
+        }
+        lt.turn();
+        lp.io.sleep(.fromMilliseconds(5), .awake) catch {};
+    } else return error.Timeout;
+    try testing.expectEqual(null, worker.links.first);
+
+    var path_buf: [64]u8 = undefined;
+    var ws = try LoopClient.open(&lt, try std.mem.print(&path_buf, "/session/{s}", .{&session_id}));
+    defer ws.deinit();
+    const status = try ws.call(1, "{\"id\":1,\"method\":\"session.status\"}");
+    defer status.deinit();
+}

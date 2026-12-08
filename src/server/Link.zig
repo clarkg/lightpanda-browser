@@ -508,3 +508,68 @@ fn writeTestFrame(socket: posix.socket_t, payload: []const u8) !void {
     @memcpy(frame[6..][0..payload.len], payload);
     try sys_net.writeAll(socket, frame[0 .. 6 + payload.len]);
 }
+
+// A link on one end of a socket pair, numbered as Server.addLink would.
+// Returns the peer's end.
+fn initTestLink(link: *Link, inbox: *Inbox, client: Inbox.ClientId) !posix.socket_t {
+    var pair: [2]posix.socket_t = undefined;
+    if (std.c.socketpair(posix.AF.LOCAL, posix.SOCK.STREAM, 0, &pair) != 0) {
+        return error.SocketPairFailed;
+    }
+    errdefer sys_net.close(pair[0]);
+    {
+        errdefer sys_net.close(pair[1]);
+        const nonblocking = @as(u32, @bitCast(posix.O{ .NONBLOCK = true }));
+        const flags = try sys_net.fcntl(pair[1], posix.F.GETFL, 0);
+        _ = try sys_net.fcntl(pair[1], posix.F.SETFL, flags | nonblocking);
+    }
+    try link.init(testing.test_app, pair[1], .cdp, inbox);
+    link.client = client;
+    return pair[0];
+}
+
+test "link: one link backing up the inbox leaves the others reading" {
+    var inbox: Inbox = .init(testing.allocator);
+    defer inbox.deinit();
+
+    var flooding: Link = undefined;
+    const flooding_peer = try initTestLink(&flooding, &inbox, 1);
+    defer sys_net.close(flooding_peer);
+    defer flooding.deinit();
+
+    var quiet: Link = undefined;
+    const quiet_peer = try initTestLink(&quiet, &inbox, 2);
+    defer sys_net.close(quiet_peer);
+    defer quiet.deinit();
+
+    const command = "{\"id\":1,\"method\":\"Browser.getVersion\"}";
+    flooding.max_inbox_backlog = 2 * command.len;
+    quiet.max_inbox_backlog = 2 * command.len;
+
+    for (0..2) |_| {
+        try writeTestFrame(flooding_peer, command);
+        try testing.expect((try flooding.readAvailable(1024)).pushed);
+    }
+    try writeTestFrame(flooding_peer, command);
+    try testing.expectError(error.InboxBacklog, flooding.readAvailable(1024));
+
+    // the inbox holds more than the quiet link's cap, none of it the quiet link's
+    try writeTestFrame(quiet_peer, command);
+    try testing.expect((try quiet.readAvailable(1024)).pushed);
+    try testing.expectEqual(2 * command.len, inbox.clientBytes(1));
+    try testing.expectEqual(command.len, inbox.clientBytes(2));
+
+    // each message names its link, and draining settles both counts
+    var from: [3]Inbox.ClientId = undefined;
+    for (&from) |*client| {
+        const msg = inbox.pop().?;
+        defer msg.deinit();
+        client.* = msg.client;
+    }
+    try testing.expectEqualSlices(Inbox.ClientId, &.{ 1, 1, 2 }, &from);
+    try testing.expectEqual(0, inbox.clientBytes(1));
+    try testing.expectEqual(0, inbox.clientBytes(2));
+
+    // and the flooding link reads its waiting frame
+    try testing.expect((try flooding.readAvailable(1024)).pushed);
+}
