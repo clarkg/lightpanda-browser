@@ -4310,10 +4310,13 @@ const LoopClient = struct {
     // Sends a command and returns its reply, skipping the events before it.
     fn call(self: *LoopClient, id: i64, payload: []const u8) !std.json.Parsed(std.json.Value) {
         try self.send(payload);
+        return self.replyTo(id);
+    }
+
+    // The reply to command `id`, skipping what comes before it.
+    fn replyTo(self: *LoopClient, id: i64) !std.json.Parsed(std.json.Value) {
         while (true) {
-            const msg = try self.next();
-            try testing.expectEqual(.text, msg.type);
-            const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, msg.data, .{ .allocate = .alloc_always });
+            const parsed = try self.nextJson();
             if (parsed.value.object.get("id")) |got| {
                 if (got.integer == id) {
                     return parsed;
@@ -4321,6 +4324,31 @@ const LoopClient = struct {
             }
             parsed.deinit();
         }
+    }
+
+    // The next message, parsed.
+    fn nextJson(self: *LoopClient) !std.json.Parsed(std.json.Value) {
+        const msg = try self.next();
+        try testing.expectEqual(.text, msg.type);
+        return std.json.parseFromSlice(std.json.Value, testing.allocator, msg.data, .{ .allocate = .alloc_always });
+    }
+
+    // The next message, which must be event `method`.
+    fn expectEvent(self: *LoopClient, method: []const u8) !std.json.Parsed(std.json.Value) {
+        const parsed = try self.nextJson();
+        errdefer parsed.deinit();
+        const got = parsed.value.object.get("method") orelse std.json.Value{ .string = "(a reply)" };
+        try testing.expectEqualSlices(u8, method, got.string);
+        return parsed;
+    }
+
+    // The next message, which must be the reply to command `id`.
+    fn expectReply(self: *LoopClient, id: i64) !std.json.Parsed(std.json.Value) {
+        const parsed = try self.nextJson();
+        errdefer parsed.deinit();
+        const got = parsed.value.object.get("id") orelse std.json.Value{ .integer = -1 };
+        try testing.expectEqual(id, got.integer);
+        return parsed;
     }
 
     // A blank page with a session on it; returns the session id in `buf`.
@@ -4340,6 +4368,11 @@ const LoopClient = struct {
     // Sends `method` with `params` (a JSON object, or "{}") on `session_id`,
     // or on the root, and returns its reply.
     fn command(self: *LoopClient, method: []const u8, params: []const u8, session_id: ?[]const u8) !std.json.Parsed(std.json.Value) {
+        return self.replyTo(try self.sendCommand(method, params, session_id));
+    }
+
+    // Sends what command() sends, reads nothing, and returns its id.
+    fn sendCommand(self: *LoopClient, method: []const u8, params: []const u8, session_id: ?[]const u8) !i64 {
         self.next_id += 1;
         var command_buf: [2048]u8 = undefined;
         var w: std.Io.Writer = .fixed(&command_buf);
@@ -4348,7 +4381,8 @@ const LoopClient = struct {
             try w.print(",\"sessionId\":\"{s}\"", .{sid});
         }
         try w.writeAll("}");
-        return self.call(self.next_id, w.buffered());
+        try self.send(w.buffered());
+        return self.next_id;
     }
 
     // The JSON of `expression`'s value on `session_id`, in `buf`.
@@ -4374,11 +4408,36 @@ const LoopClient = struct {
         return error.Timeout;
     }
 
+    // Until the document on `session_id` is `url` and has loaded. A blank
+    // page is complete before a navigation away from it commits.
+    fn waitUrl(self: *LoopClient, session_id: []const u8, url: []const u8) !void {
+        var expected_buf: [256]u8 = undefined;
+        const expected = try std.mem.print(&expected_buf, "\"{s}|complete\"", .{url});
+        var buf: [256]u8 = undefined;
+        var got: []const u8 = "";
+        for (0..300) |_| {
+            got = try self.evaluate(session_id, "location.href + '|' + document.readyState", &buf);
+            if (std.mem.eql(u8, got, expected)) {
+                break;
+            }
+            self.lt.runFor(10);
+        }
+        try testing.expectEqualSlices(u8, expected, got);
+    }
+
     const Page = struct {
         target_buf: [32]u8 = undefined,
         target_len: usize = 0,
         session_buf: [32]u8 = undefined,
         session_len: usize = 0,
+
+        // A target and a session on it, copied.
+        fn init(target_id: []const u8, session_id: []const u8) Page {
+            var page: Page = .{ .target_len = target_id.len, .session_len = session_id.len };
+            @memcpy(page.target_buf[0..target_id.len], target_id);
+            @memcpy(page.session_buf[0..session_id.len], session_id);
+            return page;
+        }
 
         fn target(self: *const Page) []const u8 {
             return self.target_buf[0..self.target_len];
@@ -4414,17 +4473,18 @@ const LoopClient = struct {
         page.session_len = session_id.len;
     }
 
-    // Reads until an event `method` arrives.
-    fn waitEvent(self: *LoopClient, method: []const u8) !void {
+    // Reads until an event `method` arrives, and returns it.
+    fn waitEvent(self: *LoopClient, method: []const u8) !std.json.Parsed(std.json.Value) {
         while (true) {
             const msg = try self.next();
             if (msg.type != .text) continue;
-            const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, msg.data, .{});
-            defer parsed.deinit();
-            const got = parsed.value.object.get("method") orelse continue;
-            if (std.mem.eql(u8, got.string, method)) {
-                return;
+            const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, msg.data, .{ .allocate = .alloc_always });
+            if (parsed.value.object.get("method")) |got| {
+                if (std.mem.eql(u8, got.string, method)) {
+                    return parsed;
+                }
             }
+            parsed.deinit();
         }
     }
 
@@ -4800,18 +4860,34 @@ test "server: a joinable browser keeps its pages across a leave and a rejoin" {
     }
 }
 
-// One client at a time for now (CDP.MAX_CLIENTS).
-test "server: a second client of a joinable browser gets 503" {
+// Each socket joined counts until the worker hands its link back, so a
+// client that leaves frees its slot for the next join.
+test "server: a joinable browser takes 16 clients at once and refuses the 17th with 503" {
     var lt = try LoopTest.init();
     defer lt.deinit();
     var browser = try lt.postBrowser("");
 
-    var a = try LoopClient.rejoin(&lt, browser.path());
-    defer a.deinit();
+    var clients: [16]LoopClient = undefined;
+    var joined: usize = 0;
+    defer for (clients[0..joined]) |*c| c.deinit();
+    clients[0] = try LoopClient.rejoin(&lt, browser.path());
+    joined = 1;
+    while (joined < clients.len) : (joined += 1) {
+        clients[joined] = try LoopClient.open(&lt, browser.path());
+    }
     try expectJoinRefused(&lt, browser.path(), "", 503);
 
-    // and the first is still served
-    const version = try a.command("Browser.getVersion", "{}", null);
+    for (&clients) |*c| {
+        const version = try c.command("Browser.getVersion", "{}", null);
+        defer version.deinit();
+        try testing.expect(version.value.object.get("result") != null);
+    }
+
+    try clients[0].sendFrame(8, "");
+    _ = try clients[0].readToEnd();
+    var again = try LoopClient.rejoin(&lt, browser.path());
+    defer again.deinit();
+    const version = try again.command("Browser.getVersion", "{}", null);
     defer version.deinit();
     try testing.expect(version.value.object.get("result") != null);
 }
@@ -5028,7 +5104,7 @@ test "server: a client's leave during a sync wait doesn't abort the page" {
                     try a.send(try std.mem.print(&command_buf, "{{\"id\":1,\"method\":\"Runtime.evaluate\",\"params\":{{\"expression\":{f}}},\"sessionId\":\"{s}\"}}", .{ std.json.fmt(xhr, .{}), page.session() }));
                 },
             }
-            try a.waitEvent("Fetch.requestPaused");
+            (try a.waitEvent("Fetch.requestPaused")).deinit();
             try sys_net.shutdown(a.socket, .send);
             _ = try a.readToEnd();
         }
@@ -5114,4 +5190,270 @@ test "server: join and leave cycles leave no fd behind" {
     }
     lt.runFor(20);
     try testing.expectEqual(before, countFds());
+}
+
+const auto_attach = "{\"autoAttach\":true,\"waitForDebuggerOnStart\":false,\"flatten\":true}";
+const auto_attach_waiting = "{\"autoAttach\":true,\"waitForDebuggerOnStart\":true,\"flatten\":true}";
+
+// The string at `path` in the JSON object `value`.
+fn jsonString(value: std.json.Value, path: []const []const u8) []const u8 {
+    var v = value;
+    for (path) |key| {
+        v = v.object.get(key) orelse return "";
+    }
+    return if (v == .string) v.string else "";
+}
+
+// As in Chrome 158, measured with three sockets: each client's own scopes
+// decide what it hears. A new tab is attached to each client whose root
+// auto-attaches, each with a session of its own, and only a client with
+// discovery on hears it was created; the creator's reply follows its own
+// events. A close is told on each session, and the target's end only to
+// discovery. A client that asked for nothing hears nothing.
+test "server: each client of a joinable browser gets its own sessions and events" {
+    var lt = try LoopTest.init();
+    defer lt.deinit();
+    var browser = try lt.postBrowser("");
+    var a = try LoopClient.rejoin(&lt, browser.path());
+    defer a.deinit();
+    var b = try LoopClient.open(&lt, browser.path());
+    defer b.deinit();
+    var c = try LoopClient.open(&lt, browser.path());
+    defer c.deinit();
+
+    (try a.command("Target.setDiscoverTargets", "{\"discover\":true}", null)).deinit();
+    (try a.command("Target.setAutoAttach", auto_attach, null)).deinit();
+    (try b.command("Target.setAutoAttach", auto_attach, null)).deinit();
+
+    const create = try a.sendCommand("Target.createTarget", "{\"url\":\"about:blank\"}", null);
+    (try a.expectEvent("Target.targetCreated")).deinit();
+    var page_a: LoopClient.Page = blk: {
+        const attached = try a.expectEvent("Target.attachedToTarget");
+        defer attached.deinit();
+        try testing.expectEqualSlices(u8, "", jsonString(attached.value, &.{"sessionId"}));
+        break :blk .init(jsonString(attached.value, &.{ "params", "targetInfo", "targetId" }), jsonString(attached.value, &.{ "params", "sessionId" }));
+    };
+    {
+        const created = try a.expectReply(create);
+        defer created.deinit();
+        try testing.expectEqualSlices(u8, page_a.target(), jsonString(created.value, &.{ "result", "targetId" }));
+    }
+    var page_b: LoopClient.Page = blk: {
+        const attached = try b.expectEvent("Target.attachedToTarget");
+        defer attached.deinit();
+        break :blk .init(jsonString(attached.value, &.{ "params", "targetInfo", "targetId" }), jsonString(attached.value, &.{ "params", "sessionId" }));
+    };
+    try testing.expectEqualSlices(u8, page_a.target(), page_b.target());
+    try testing.expect(!std.mem.eql(u8, page_a.session(), page_b.session()));
+
+    // Each session answers its own client only.
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualSlices(u8, "\"about:blank\"", try a.evaluate(page_a.session(), "location.href", &buf));
+    try testing.expectEqualSlices(u8, "\"about:blank\"", try b.evaluate(page_b.session(), "location.href", &buf));
+    {
+        const foreign = try a.command("Runtime.evaluate", "{\"expression\":\"1\"}", page_b.session());
+        defer foreign.deinit();
+        try testing.expectEqual(-32001, foreign.value.object.get("error").?.object.get("code").?.integer);
+    }
+
+    var params_buf: [128]u8 = undefined;
+    const close = try b.sendCommand("Target.closeTarget", try std.mem.print(&params_buf, "{{\"targetId\":\"{s}\"}}", .{page_b.target()}), null);
+    (try b.expectReply(close)).deinit();
+    for ([_]*LoopClient{ &a, &b }, [_][]const u8{ page_a.session(), page_b.session() }) |client, session_id| {
+        {
+            const detached = try client.expectEvent("Inspector.detached");
+            defer detached.deinit();
+            try testing.expectEqualSlices(u8, session_id, jsonString(detached.value, &.{"sessionId"}));
+        }
+        const detached = try client.expectEvent("Target.detachedFromTarget");
+        defer detached.deinit();
+        try testing.expectEqualSlices(u8, session_id, jsonString(detached.value, &.{ "params", "sessionId" }));
+    }
+    (try a.expectEvent("Target.targetDestroyed")).deinit();
+
+    // Nothing else came to anyone: each one's next message is its reply.
+    for ([_]*LoopClient{ &a, &b, &c }) |client| {
+        const version = try client.sendCommand("Browser.getVersion", "{}", null);
+        (try client.expectReply(version)).deinit();
+    }
+}
+
+// A leaves, by close frame or EOF. B's sessions, on a page A attached to and
+// on one A's auto-attach made, keep answering, B hears nothing of A's
+// sessions, and the pages stay.
+test "server: one client's leave changes nothing for another" {
+    const Ending = enum { close_frame, eof };
+    for ([_]Ending{ .close_frame, .eof }) |ending| {
+        errdefer std.debug.print("ending: {s}\n", .{@tagName(ending)});
+        var lt = try LoopTest.init();
+        defer lt.deinit();
+        var browser = try lt.postBrowser("");
+        var a = try LoopClient.rejoin(&lt, browser.path());
+        defer a.deinit();
+        var b = try LoopClient.open(&lt, browser.path());
+        defer b.deinit();
+
+        var page = try b.newPage(test_page);
+        try b.waitLoaded(page.session());
+        var page_a = page;
+        try a.attach(&page_a);
+        (try a.command("Target.setAutoAttach", auto_attach, null)).deinit();
+        var second = try a.newPage("about:blank");
+        var buf: [128]u8 = undefined;
+        _ = try a.evaluate(page_a.session(), "window.fromA = 1; 1", &buf);
+
+        switch (ending) {
+            .close_frame => try a.sendFrame(8, ""),
+            .eof => try sys_net.shutdown(a.socket, .send),
+        }
+        _ = try a.readToEnd();
+
+        {
+            const targets_id = try b.sendCommand("Target.getTargets", "{}", null);
+            const targets = try b.expectReply(targets_id);
+            defer targets.deinit();
+            try testing.expectEqual(2, targets.value.object.get("result").?.object.get("targetInfos").?.array.items.len);
+        }
+        try testing.expectEqualSlices(u8, "1", try b.evaluate(page.session(), "window.fromA", &buf));
+        try b.attach(&second);
+        try testing.expectEqualSlices(u8, "\"about:blank\"", try b.evaluate(second.session(), "location.href", &buf));
+    }
+}
+
+// As in Chrome 158: a request pauses first at the session attached last, here
+// A's, then at the one attached before it, B's, in another client, when A
+// continues it or leaves.
+test "server: a paused request moves on to another client's session" {
+    const Hand = enum { continue_request, leave };
+    for ([_]Hand{ .continue_request, .leave }) |hand| {
+        errdefer std.debug.print("hand: {s}\n", .{@tagName(hand)});
+        var lt = try LoopTest.init();
+        defer lt.deinit();
+        var browser = try lt.postBrowser("");
+        var b = try LoopClient.rejoin(&lt, browser.path());
+        defer b.deinit();
+        var a = try LoopClient.open(&lt, browser.path());
+        defer a.deinit();
+
+        var page = try b.newPage("about:blank");
+        var page_a = page;
+        try a.attach(&page_a);
+        const patterns = "{\"patterns\":[{\"urlPattern\":\"*dom1.html\"}]}";
+        (try b.command("Fetch.enable", patterns, page.session())).deinit();
+        (try a.command("Fetch.enable", patterns, page_a.session())).deinit();
+
+        var params_buf: [128]u8 = undefined;
+        _ = try b.sendCommand("Page.navigate", try std.mem.print(&params_buf, "{{\"url\":\"{s}\"}}", .{test_page}), page.session());
+        {
+            const paused = try a.waitEvent("Fetch.requestPaused");
+            defer paused.deinit();
+            try testing.expectEqualSlices(u8, page_a.session(), jsonString(paused.value, &.{"sessionId"}));
+            switch (hand) {
+                .continue_request => (try a.command("Fetch.continueRequest", try std.mem.print(&params_buf, "{{\"requestId\":\"{s}\"}}", .{jsonString(paused.value, &.{ "params", "requestId" })}), page_a.session())).deinit(),
+                .leave => {
+                    try sys_net.shutdown(a.socket, .send);
+                    _ = try a.readToEnd();
+                },
+            }
+        }
+        {
+            const paused = try b.waitEvent("Fetch.requestPaused");
+            defer paused.deinit();
+            try testing.expectEqualSlices(u8, page.session(), jsonString(paused.value, &.{"sessionId"}));
+            (try b.command("Fetch.continueRequest", try std.mem.print(&params_buf, "{{\"requestId\":\"{s}\"}}", .{jsonString(paused.value, &.{ "params", "requestId" })}), page.session())).deinit();
+        }
+        try b.waitUrl(page.session(), test_page);
+    }
+}
+
+// As in Chrome 158: with two clients waiting for the debugger, a new blank
+// page's navigation goes out only once both have let it go, the second by
+// resuming its own session or by leaving. One resume is not enough.
+test "server: a new page waits for every client that waits for the debugger" {
+    const Release = enum { resume_session, leave };
+    for ([_]Release{ .resume_session, .leave }) |release| {
+        errdefer std.debug.print("release: {s}\n", .{@tagName(release)});
+        var lt = try LoopTest.init();
+        defer lt.deinit();
+        var browser = try lt.postBrowser("");
+        var a = try LoopClient.rejoin(&lt, browser.path());
+        defer a.deinit();
+        var b = try LoopClient.open(&lt, browser.path());
+        defer b.deinit();
+
+        (try a.command("Target.setAutoAttach", auto_attach_waiting, null)).deinit();
+        (try b.command("Target.setAutoAttach", auto_attach_waiting, null)).deinit();
+        _ = try a.sendCommand("Target.createTarget", "{\"url\":\"about:blank\"}", null);
+        var sessions: [2]LoopClient.Page = undefined;
+        for ([_]*LoopClient{ &a, &b }, &sessions) |client, *session| {
+            const attached = try client.waitEvent("Target.attachedToTarget");
+            defer attached.deinit();
+            try testing.expectEqual(true, attached.value.object.get("params").?.object.get("waitingForDebugger").?.bool);
+            session.* = .init(jsonString(attached.value, &.{ "params", "targetInfo", "targetId" }), jsonString(attached.value, &.{ "params", "sessionId" }));
+        }
+
+        var params_buf: [128]u8 = undefined;
+        _ = try a.sendCommand("Page.navigate", try std.mem.print(&params_buf, "{{\"url\":\"{s}\"}}", .{test_page}), sessions[0].session());
+        (try a.command("Runtime.runIfWaitingForDebugger", "{}", sessions[0].session())).deinit();
+        lt.runFor(200);
+        var buf: [128]u8 = undefined;
+        try testing.expectEqualSlices(u8, "\"about:blank\"", try a.evaluate(sessions[0].session(), "location.href", &buf));
+
+        switch (release) {
+            .resume_session => (try b.command("Runtime.runIfWaitingForDebugger", "{}", sessions[1].session())).deinit(),
+            .leave => {
+                try sys_net.shutdown(b.socket, .send);
+                _ = try b.readToEnd();
+            },
+        }
+        try a.waitUrl(sessions[0].session(), test_page);
+    }
+}
+
+// Clients that join, attach, auto-attach and leave around one that stays: the
+// one that stays keeps answering, and they leave no fd behind. The leak check
+// covers memory.
+test "server: 500 clients joining and leaving around one that stays leave nothing behind" {
+    if (comptime builtin.target.os.tag != .linux) {
+        return error.SkipZigTest;
+    }
+    var lt = try LoopTest.init();
+    defer lt.deinit();
+    var browser = try lt.postBrowser("");
+    var stays = try LoopClient.rejoin(&lt, browser.path());
+    defer stays.deinit();
+    (try stays.command("Target.setAutoAttach", auto_attach, null)).deinit();
+    var page = try stays.newPage("about:blank");
+
+    const cycle = struct {
+        fn run(t: *LoopTest, path: []const u8, target: *LoopClient.Page, i: usize) !void {
+            var c = try LoopClient.open(t, path);
+            defer c.deinit();
+            (try c.command("Target.setAutoAttach", auto_attach, null)).deinit();
+            var mine = target.*;
+            try c.attach(&mine);
+            var buf: [32]u8 = undefined;
+            _ = try c.evaluate(mine.session(), "1", &buf);
+            if (i % 3 == 0) {
+                (try c.command("Target.detachFromTarget", "{}", null)).deinit();
+            }
+            if (i % 2 == 0) {
+                try c.sendFrame(8, "");
+            } else {
+                try sys_net.shutdown(c.socket, .send);
+            }
+            _ = try c.readToEnd();
+        }
+    }.run;
+
+    try cycle(&lt, browser.path(), &page, 0);
+    lt.runFor(20);
+    const before = countFds();
+    for (1..501) |i| {
+        try cycle(&lt, browser.path(), &page, i);
+    }
+    lt.runFor(20);
+    try testing.expectEqual(before, countFds());
+    var buf: [32]u8 = undefined;
+    try testing.expectEqualSlices(u8, "2", try stays.evaluate(page.session(), "1 + 1", &buf));
 }
