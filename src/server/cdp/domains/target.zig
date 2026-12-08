@@ -586,8 +586,6 @@ fn doAttachtoTarget(cmd: *CDP.Command, target: *CDP.Target) !void {
     const parent_id = target.session_id;
 
     if (target.session_id == null) {
-        // extra_headers should not be kept on a new frame or tab
-        target.extra_headers.clearRetainingCapacity();
         _ = try target.attachPrimarySession(cmd.cdp.session_id_gen.next());
     }
 

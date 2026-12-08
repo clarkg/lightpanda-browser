@@ -32,7 +32,6 @@ const AXNode = @import("AXNode.zig");
 const NodeRegistry = @import("../../NodeRegistry.zig");
 const Notification = @import("../../Notification.zig");
 
-const http = @import("../../network/http.zig");
 const HttpClient = @import("../../network/HttpClient.zig");
 
 const Mime = @import("../../browser/Mime.zig");
@@ -159,9 +158,6 @@ next_exception_id: u32 = 1,
 // Evaluated in each new document after navigation completes.
 scripts_on_new_document: std.ArrayList(ScriptOnNewDocument) = .empty,
 next_script_id: u32 = 1,
-
-// Extra headers to add to all requests.
-extra_headers: std.ArrayList(http.Header) = .empty,
 
 // Fetch pause ids are per target: each pause of a request, at any of the
 // target's sessions, gets the next one.
@@ -456,6 +452,8 @@ pub fn networkEnable(self: *Target, attached: *AttachedSession, limits: network_
 
 pub fn networkDisable(self: *Target, attached: *AttachedSession) void {
     attached.domains.remove(.network);
+    // As in Chrome, Network.disable drops the session's extra headers.
+    network_domain.freeExtraHeaders(self.cdp.allocator, &attached.extra_headers);
     if (self.enabled(.network)) {
         return;
     }

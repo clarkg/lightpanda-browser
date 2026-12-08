@@ -473,6 +473,9 @@ pub const BrowserContext = struct {
         set_child_nodes_sent: std.AutoHashMapUnmanaged(NodeRegistry.Id, void) = .empty,
         // null while Fetch is off on this session.
         fetch: ?fetch_domain.FetchState = null,
+        // Network.setExtraHTTPHeaders. They apply while the session has
+        // Network on. Each name and value is its own allocation.
+        extra_headers: std.ArrayList(HttpClient.Header) = .empty,
         // Detached: no lookup finds it and nothing is sent on it. It waits
         // in BrowserContext.detached for CDP.reap to free it.
         state: enum { live, detached } = .live,
@@ -980,6 +983,7 @@ pub const BrowserContext = struct {
         if (attached.fetch) |*state| {
             fetch_domain.cancel(state, &self.cdp.browser.http_client);
         }
+        network_domain.freeExtraHeaders(self.cdp.allocator, &attached.extra_headers);
         self.notification.unregisterAll(attached);
         attached.inspector_session.deinit();
         attached.set_child_nodes_sent.deinit(self.cdp.allocator);

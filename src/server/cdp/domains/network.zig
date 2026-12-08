@@ -228,14 +228,14 @@ fn setExtraHTTPHeaders(cmd: *CDP.Command) !void {
         headers: std.json.ArrayHashMap([]const u8),
     })) orelse return error.InvalidParams;
 
-    const target = try cmd.target();
+    const attached = cmd.attachedSession() orelse return cmd.sendResult(null, .{});
 
-    // Copy the headers onto the target's arena
-    const arena = target.arena.allocator();
-    const extra_headers = &target.extra_headers;
-
-    extra_headers.clearRetainingCapacity();
-    try extra_headers.ensureTotalCapacity(arena, params.headers.map.count());
+    // The session's new set replaces its old one, which is freed: a session
+    // can set its headers any number of times.
+    const allocator = cmd.cdp.allocator;
+    var extra_headers: std.ArrayList(HttpClient.Header) = .empty;
+    errdefer freeExtraHeaders(allocator, &extra_headers);
+    try extra_headers.ensureTotalCapacity(allocator, params.headers.map.count());
     var it = params.headers.map.iterator();
     while (it.next()) |header| {
         const key = header.key_ptr.*;
@@ -262,13 +262,26 @@ fn setExtraHTTPHeaders(cmd: *CDP.Command) !void {
             };
         }
 
+        const name = try allocator.dupe(u8, key);
+        errdefer allocator.free(name);
         extra_headers.appendAssumeCapacity(.{
-            .name = try arena.dupe(u8, key),
-            .value = try arena.dupe(u8, value),
+            .name = name,
+            .value = try allocator.dupe(u8, value),
         });
     }
 
+    std.mem.swap(std.ArrayList(HttpClient.Header), &attached.extra_headers, &extra_headers);
+    freeExtraHeaders(allocator, &extra_headers);
     return cmd.sendResult(null, .{});
+}
+
+pub fn freeExtraHeaders(allocator: Allocator, headers: *std.ArrayList(HttpClient.Header)) void {
+    for (headers.items) |header| {
+        allocator.free(header.name);
+        allocator.free(header.value);
+    }
+    headers.deinit(allocator);
+    headers.* = .empty;
 }
 
 const Cookie = @import("../../../browser/webapi/storage/storage.zig").Cookie;
@@ -531,9 +544,14 @@ pub fn httpRequestStart(arena: Allocator, target: *CDP.Target, msg: *const Notif
 
     // Modify request with extra CDP headers: the .cdp layer overrides both
     // built-in defaults and script-set headers of the same name (Chrome
-    // behavior), but never a .fixed header.
-    for (target.extra_headers.items) |extra| {
-        try transfer.setHeader(extra.name, extra.value, .{ .source = .cdp });
+    // behavior), but never a .fixed header. As in Chrome, each session with
+    // Network on adds its own in attach order, so a later session's header
+    // of the same name wins.
+    var sessions = target.sessionsWith(.network);
+    while (sessions.next()) |attached| {
+        for (attached.extra_headers.items) |extra| {
+            try transfer.setHeader(extra.name, extra.value, .{ .source = .cdp });
+        }
     }
 
     // We're missing a bunch of fields, but, for now, this eems like enough
@@ -883,7 +901,7 @@ test "cdp.network setExtraHTTPHeaders" {
     });
 
     const bc = &ctx.cdp().browser_context.?;
-    try testing.expectEqual((try testing.firstTarget(bc)).extra_headers.items.len, 1);
+    try testing.expectEqual(bc.attached_sessions.get("NESI-A").?.extra_headers.items.len, 1);
 }
 
 test "cdp.network setExtraHTTPHeaders rejects non-printable User-Agent" {
@@ -903,10 +921,10 @@ test "cdp.network setExtraHTTPHeaders rejects non-printable User-Agent" {
         } },
     });
 
-    const target = try testing.firstTarget(bc);
-    try testing.expectEqual(target.extra_headers.items.len, 1);
-    try testing.expectEqual("x-custom", target.extra_headers.items[0].name);
-    try testing.expectEqual("hi", target.extra_headers.items[0].value);
+    const attached = bc.attached_sessions.get("NESI-UA1").?;
+    try testing.expectEqual(attached.extra_headers.items.len, 1);
+    try testing.expectEqual("x-custom", attached.extra_headers.items[0].name);
+    try testing.expectEqual("hi", attached.extra_headers.items[0].value);
 }
 
 test "cdp.network setExtraHTTPHeaders rejects a Mozilla User-Agent" {
@@ -924,7 +942,7 @@ test "cdp.network setExtraHTTPHeaders rejects a Mozilla User-Agent" {
     });
 
     const bc = &ctx.cdp().browser_context.?;
-    try testing.expectEqual((try testing.firstTarget(bc)).extra_headers.items.len, 0);
+    try testing.expectEqual(bc.attached_sessions.get("NESI-UA2").?.extra_headers.items.len, 0);
 }
 
 test "cdp.network setExtraHTTPHeaders accepts valid User-Agent" {
@@ -940,7 +958,7 @@ test "cdp.network setExtraHTTPHeaders accepts valid User-Agent" {
     });
 
     const bc = &ctx.cdp().browser_context.?;
-    try testing.expectEqual((try testing.firstTarget(bc)).extra_headers.items.len, 1);
+    try testing.expectEqual(bc.attached_sessions.get("NESI-UA3").?.extra_headers.items.len, 1);
 }
 
 test "cdp.network setExtraHTTPHeaders rejects a Mozilla User-Agent smuggled via a colon in the key" {
@@ -961,7 +979,7 @@ test "cdp.network setExtraHTTPHeaders rejects a Mozilla User-Agent smuggled via 
     });
 
     const bc = &ctx.cdp().browser_context.?;
-    try testing.expectEqual((try testing.firstTarget(bc)).extra_headers.items.len, 0);
+    try testing.expectEqual(bc.attached_sessions.get("NESI-UA4").?.extra_headers.items.len, 0);
 }
 
 test "cdp.network setExtraHTTPHeaders rejects a header that smuggles CRLF" {
@@ -983,10 +1001,10 @@ test "cdp.network setExtraHTTPHeaders rejects a header that smuggles CRLF" {
         } },
     });
 
-    const target = try testing.firstTarget(bc);
-    try testing.expectEqual(target.extra_headers.items.len, 1);
-    try testing.expectEqual("x-keep", target.extra_headers.items[0].name);
-    try testing.expectEqual("ok", target.extra_headers.items[0].value);
+    const attached = bc.attached_sessions.get("NESI-UA5").?;
+    try testing.expectEqual(attached.extra_headers.items.len, 1);
+    try testing.expectEqual("x-keep", attached.extra_headers.items[0].name);
+    try testing.expectEqual("ok", attached.extra_headers.items[0].value);
 }
 
 test "cdp.network setExtraHTTPHeaders rejects a name that isn't an HTTP token" {
@@ -1008,10 +1026,10 @@ test "cdp.network setExtraHTTPHeaders rejects a name that isn't an HTTP token" {
         } },
     });
 
-    const target = try testing.firstTarget(bc);
-    try testing.expectEqual(target.extra_headers.items.len, 1);
-    try testing.expectEqual("x-keep", target.extra_headers.items[0].name);
-    try testing.expectEqual("ok", target.extra_headers.items[0].value);
+    const attached = bc.attached_sessions.get("NESI-UA6").?;
+    try testing.expectEqual(attached.extra_headers.items.len, 1);
+    try testing.expectEqual("x-keep", attached.extra_headers.items[0].name);
+    try testing.expectEqual("ok", attached.extra_headers.items[0].value);
 }
 
 test "cdp.Network: cookies" {
