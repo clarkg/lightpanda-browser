@@ -238,6 +238,15 @@ pub fn reapDue(self: *const Driver) bool {
     };
 }
 
+// Worker thread. A command on the stack can only end, so a drain inside it
+// stops (see CDP.unwinding).
+pub fn unwinding(self: *const Driver) bool {
+    return switch (self.impl) {
+        .cdp => |cdp| cdp.unwinding(),
+        .bidi => false,
+    };
+}
+
 // Worker thread. Tell the http_client about us (so it can monitor our inbox)
 pub fn attach(self: *const Driver) void {
     self.browser.http_client.driver = self.*;

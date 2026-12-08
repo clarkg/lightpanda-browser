@@ -6588,3 +6588,70 @@ test "server: a create pipelined right behind a dispose under another client's w
         try testing.expectEqualSlices(u8, "2", try b.evaluate(fresh.session(), "1 + 1", &buf));
     }
 }
+
+// A client leaves right behind its dispose of the context a command waits in:
+// B under A's wait on a shared browser, or A under its own wait on a private
+// one. Its close or hang-up comes while the drain that ran the dispose has
+// stopped for the waiting command to end, and is handled once it has: the
+// client is let go at once, not after the wait's 6 s.
+test "server: a client that leaves right behind a dispose under a wait is let go at once" {
+    const Kind = enum { shared, private };
+    const Leave = enum { close, hang_up };
+    for ([_]Kind{ .shared, .private }) |kind| {
+        for ([_]Leave{ .close, .hang_up }) |leave| {
+            errdefer std.debug.print("kind: {s}, leave: {s}\n", .{ @tagName(kind), @tagName(leave) });
+            var lt = try LoopTest.init();
+            defer lt.deinit();
+            var browser = switch (kind) {
+                .shared => try lt.postBrowser(""),
+                .private => undefined,
+            };
+            var a = switch (kind) {
+                .shared => try LoopClient.rejoin(&lt, browser.path()),
+                .private => try LoopClient.open(&lt, "/"),
+            };
+            defer a.deinit();
+            var b = switch (kind) {
+                .shared => try LoopClient.open(&lt, browser.path()),
+                .private => undefined,
+            };
+            defer if (kind == .shared) b.deinit();
+            const leaver = switch (kind) {
+                .shared => &b,
+                .private => &a,
+            };
+            try leaver.noDelay();
+
+            var page = try a.newPage("about:blank");
+            const contexts = try a.command("Target.getBrowserContexts", "{}", null);
+            defer contexts.deinit();
+            var id_buf: [64]u8 = undefined;
+            _ = try a.busyPage(page.session(), &a, page.session(), &id_buf);
+            const waiting = try a.sendCommand("LP.waitUntil", "{\"until\":\"networkidle\",\"timeout\":6000}", page.session());
+            lt.runFor(100);
+
+            var params_buf: [128]u8 = undefined;
+            const context_id = contexts.value.object.get("result").?.object.get("browserContextIds").?.array.items[0].string;
+            const start = lp.datetime.milliTimestamp(.boot);
+            _ = try leaver.sendCommand("Target.disposeBrowserContext", try std.mem.print(&params_buf, "{{\"browserContextId\":\"{s}\"}}", .{context_id}), null);
+            switch (leave) {
+                .close => try leaver.sendFrame(8, ""),
+                .hang_up => try sys_net.shutdown(leaver.socket, .send),
+            }
+
+            switch (kind) {
+                .private => try lt.runUntilNoWorkers(),
+                // B's socket ends once the browser has let B go.
+                .shared => while (try b.textBefore(start + 2_000)) |_| {},
+            }
+            try testing.expect(lp.datetime.milliTimestamp(.boot) - start < 2_000);
+
+            if (kind == .shared) {
+                const waited = try a.replyWithin(waiting, 500);
+                try testing.expect(waited != null);
+                defer waited.?.deinit();
+                try testing.expect(waited.?.value.object.get("error") != null);
+            }
+        }
+    }
+}

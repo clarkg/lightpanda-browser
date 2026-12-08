@@ -688,6 +688,19 @@ pub fn createBrowserContext(self: *CDP) ![]const u8 {
     return id;
 }
 
+// Worker thread. The context was disposed under a command still on the stack
+// and waits for reap (see disposeBrowserContext). The commands that drain the
+// inbox there (LP.waitUntil, LP.waitForSelector) wait on one of its pages,
+// which are gone, so they can only end. Their drains stop, and what came after
+// the dispose runs in the drain that dispatched them, once they have: a create
+// there frees the disposed context itself (createBrowserContext).
+pub fn unwinding(self: *const CDP) bool {
+    if (self.browser_context) |*bc| {
+        return bc.disposed and self.command_depth > 0;
+    }
+    return false;
+}
+
 // The context, unless it was disposed and waits for CDP.reap.
 pub fn liveBrowserContext(self: *CDP) ?*BrowserContext {
     const bc = &(self.browser_context orelse return null);

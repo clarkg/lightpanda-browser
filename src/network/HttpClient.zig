@@ -1747,7 +1747,7 @@ fn drainInbox(self: *Client, mode: DrainMode) !void {
     const inbox = driver.inbox;
     while (true) {
         const msg = switch (mode) {
-            .all => inbox.pop(),
+            .all => if (driver.unwinding()) return else inbox.pop(),
             .sync_wait => inbox.popIf(allowDuringSyncWait),
             .terminal => inbox.popIf(isTerminal),
         } orelse return;
