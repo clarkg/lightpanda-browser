@@ -623,14 +623,14 @@ test "link: one link backing up the inbox leaves the others reading" {
 }
 
 // A shared link on one end of a socket pair with small buffers, and a thread
-// that reads the other end 4 KB every 20 ms until the link's socket shuts.
+// that reads the other end with `read` until the link's socket shuts.
 const SlowPeer = struct {
     inbox: Inbox,
     link: Link,
     peer: posix.socket_t,
     reader: std.Thread,
 
-    fn init(self: *SlowPeer, send_timeout_ms: i32) !void {
+    fn init(self: *SlowPeer, send_timeout_ms: i32, comptime read: fn (posix.socket_t) void) !void {
         var pair: [2]posix.socket_t = undefined;
         if (std.c.socketpair(posix.AF.LOCAL, posix.SOCK.STREAM, 0, &pair) != 0) {
             return error.SocketPairFailed;
@@ -666,12 +666,31 @@ const SlowPeer = struct {
         sys_net.close(self.peer);
     }
 
-    fn read(fd: posix.socket_t) void {
+    // 4 KB every 20 ms, about 200 KB/s.
+    fn readSlowly(fd: posix.socket_t) void {
         var buf: [4096]u8 = undefined;
         while (true) {
             const n = posix.read(fd, &buf) catch return;
             if (n == 0) return;
             lp.io.sleep(.fromMilliseconds(20), .awake) catch {};
+        }
+    }
+
+    // Whole 1 KB blocks only, one a millisecond: a peer that keeps up, but
+    // always leaves the last bytes sent in flight, as a remote TCP peer always
+    // has some it hasn't acknowledged yet.
+    fn readBlocks(fd: posix.socket_t) void {
+        var buf: [1024]u8 = undefined;
+        while (true) {
+            var pfd = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
+            _ = posix.poll(&pfd, 1) catch return;
+            if (pfd[0].revents & posix.POLL.HUP != 0) return;
+            var queued: c_int = 0;
+            if (std.c.ioctl(fd, std.c.T.FIONREAD, &queued) != 0) return;
+            if (queued >= buf.len) {
+                _ = posix.read(fd, &buf) catch return;
+            }
+            lp.io.sleep(.fromMilliseconds(1), .awake) catch {};
         }
     }
 };
@@ -680,7 +699,7 @@ const SlowPeer = struct {
 // wait, so only a deadline across partial writes bounds the send.
 test "link: a shared link's send waits one deadline across partial writes, and failing closes the link" {
     var slow: SlowPeer = undefined;
-    try slow.init(200);
+    try slow.init(200, SlowPeer.readSlowly);
     defer slow.deinit();
 
     // 1 MB takes the peer about 5 s
@@ -702,7 +721,7 @@ test "link: a shared link's send waits one deadline across partial writes, and f
 // messages it is sent.
 test "link: a shared link's sends to a peer that never catches up stop after one deadline in all" {
     var slow: SlowPeer = undefined;
-    try slow.init(200);
+    try slow.init(200, SlowPeer.readSlowly);
     defer slow.deinit();
 
     // each 24 KB message waits about 100 ms
@@ -718,24 +737,58 @@ test "link: a shared link's sends to a peer that never catches up stop after one
     try testing.expect(lp.datetime.milliTimestamp(.boot) - start < 600);
 }
 
-// A peer that falls behind now and then, but takes everything sent in between,
-// keeps its link: its sends' waits count from when it last caught up.
-test "link: a shared link's peer that catches up between bursts keeps its link" {
+// A peer that holds each send up most of a deadline, then takes everything,
+// doesn't keep up: what its sends wait is paid back only at a quarter of the
+// time between them. Its link closes after about one deadline of waiting in
+// all, however often it catches up.
+test "link: a shared link's peer that stalls each send, then catches up, is let go" {
     var slow: SlowPeer = undefined;
-    try slow.init(400);
+    try slow.init(200, SlowPeer.readSlowly);
     defer slow.deinit();
 
-    // each 24 KB burst waits about 100 ms, four of them more than the deadline
-    const payload = try testing.allocator.alloc(u8, 24 * 1024);
+    // each 36 KB message waits about 140 ms
+    const payload = try testing.allocator.alloc(u8, 36 * 1024);
     defer testing.allocator.free(payload);
     @memset(payload, 'a');
 
-    for (0..4) |_| {
+    var waited: u64 = 0;
+    for (0..10) |_| {
+        const start = lp.datetime.milliTimestamp(.boot);
         try slow.link.send(payload);
-        for (0..100) |_| {
-            if (try sys_net.unsentBytes(slow.link.socket) == 0) break;
-            try lp.io.sleep(.fromMilliseconds(10), .awake);
+        waited += lp.datetime.milliTimestamp(.boot) - start;
+        if (slow.link.closed) {
+            break;
         }
+        // the peer takes what's left
+        try lp.io.sleep(.fromMilliseconds(100), .awake);
     }
-    try testing.expect(slow.link.closed == false);
+    try testing.expect(slow.link.closed);
+    try testing.expect(waited < 400);
+}
+
+// A peer that keeps up with what it's sent keeps its link, though some of it is
+// still in flight each time a send starts, and each burst of sends waits a
+// little. The waits add up past the deadline, but they are a small share of
+// the time.
+test "link: a shared link's peer that keeps up keeps its link, with bytes always in flight" {
+    var peer: SlowPeer = undefined;
+    try peer.init(100, SlowPeer.readBlocks);
+    defer peer.deinit();
+    // room for a burst
+    const room = std.mem.toBytes(@as(c_int, 32 * 1024));
+    try posix.setsockopt(peer.link.socket, posix.SOL.SOCKET, posix.SO.SNDBUF, &room);
+
+    // The peer takes whole 1 KB blocks only, so after these 100 bytes the
+    // last 100 sent are always in flight.
+    try peer.link.send(repeat("a", 100));
+
+    const message = repeat("a", 1024);
+    for (0..10) |_| {
+        // a burst of 64 KB, which waits about 50 ms
+        for (0..64) |_| {
+            try peer.link.send(message);
+        }
+        try lp.io.sleep(.fromMilliseconds(400), .awake);
+    }
+    try testing.expect(peer.link.closed == false);
 }
