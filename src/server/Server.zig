@@ -4326,6 +4326,38 @@ const LoopClient = struct {
         }
     }
 
+    // The reply to command `id` if it comes within `ms`, else null.
+    fn replyWithin(self: *LoopClient, id: i64, ms: u64) !?std.json.Parsed(std.json.Value) {
+        const end = lp.datetime.milliTimestamp(.boot) + ms;
+        while (true) {
+            if (try self.reader.next()) |msg| {
+                if (msg.type != .text) continue;
+                const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, msg.data, .{ .allocate = .alloc_always });
+                if (parsed.value.object.get("id")) |got| {
+                    if (got.integer == id) {
+                        return parsed;
+                    }
+                }
+                parsed.deinit();
+                continue;
+            }
+            self.reader.compact();
+            if (lp.datetime.milliTimestamp(.boot) >= end) {
+                return null;
+            }
+            self.lt.turn();
+            var pfd = [_]posix.pollfd{.{ .fd = self.socket, .events = posix.POLL.IN, .revents = 0 }};
+            if (try posix.poll(&pfd, 5) == 0) {
+                continue;
+            }
+            const n = try posix.read(self.socket, self.reader.readBuf());
+            if (n == 0) {
+                return error.Closed;
+            }
+            self.reader.len += n;
+        }
+    }
+
     // The next message, parsed.
     fn nextJson(self: *LoopClient) !std.json.Parsed(std.json.Value) {
         const msg = try self.next();
@@ -5614,5 +5646,36 @@ test "server: closing another page doesn't break a page's sync wait" {
         const infos = targets.value.object.get("result").?.object.get("targetInfos").?.array.items;
         try testing.expectEqual(1, infos.len);
         try testing.expectEqualSlices(u8, left, infos[0].object.get("targetId").?.string);
+    }
+}
+
+// A page's Worker, or an iframe the page removed while its script runs, waits
+// on a request A paused. B closing that page ends the wait as it does for the
+// page's own script, so the close is answered at once.
+test "server: closing a page ends a sync wait of its worker or of its removed iframe" {
+    const fixtures = [_][]const u8{ "worker_sync.html", "discarded_sync.html" };
+    for (fixtures) |fixture| {
+        errdefer std.debug.print("fixture: {s}\n", .{fixture});
+        var lt = try LoopTest.init();
+        defer lt.deinit();
+        var browser = try lt.postBrowser("");
+        var a = try LoopClient.rejoin(&lt, browser.path());
+        defer a.deinit();
+        var b = try LoopClient.open(&lt, browser.path());
+        defer b.deinit();
+
+        var page = try a.newPage("about:blank");
+        (try a.command("Fetch.enable", "{\"patterns\":[{\"urlPattern\":\"*/sync_import.js\"}]}", page.session())).deinit();
+        var params_buf: [256]u8 = undefined;
+        _ = try a.sendCommand("Page.navigate", try std.mem.print(&params_buf, "{{\"url\":\"http://127.0.0.1:9582/src/browser/tests/cdp/{s}\"}}", .{fixture}), page.session());
+        (try a.waitEvent("Fetch.requestPaused")).deinit();
+
+        const closing = try b.sendCommand("Target.closeTarget", try std.mem.print(&params_buf, "{{\"targetId\":\"{s}\"}}", .{page.target()}), null);
+        const closed = try b.replyWithin(closing, 2000);
+        try testing.expect(closed != null);
+        closed.?.deinit();
+        const targets = try b.command("Target.getTargets", "{}", null);
+        defer targets.deinit();
+        try testing.expectEqual(0, targets.value.object.get("result").?.object.get("targetInfos").?.array.items.len);
     }
 }
