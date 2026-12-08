@@ -894,7 +894,7 @@ pub fn frameNavigated(arena: Allocator, target: *CDP.Target, event: *const Notif
     // The DOM.documentUpdated event must be send after the frameNavigated one.
     // chromedp client expects to receive the events is this order.
     // see https://github.com/chromedp/chromedp/issues/1558
-    try cdp.sendEvent("DOM.documentUpdated", null, .{ .session_id = session_id });
+    try target.emit(.dom, "DOM.documentUpdated", null);
 }
 
 pub fn frameNavigatedWithinDocument(target: *CDP.Target, event: *const Notification.FrameNavigatedWithinDocument) !void {

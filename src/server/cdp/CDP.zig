@@ -35,6 +35,7 @@ const WS = @import("../WS.zig");
 const Link = @import("../Link.zig");
 const json_input = @import("../json_input.zig");
 const Incrementing = @import("id.zig").Incrementing;
+const NodeRegistry = @import("../../NodeRegistry.zig");
 pub const Target = @import("Target.zig");
 
 const network_domain = @import("domains/network.zig");
@@ -428,8 +429,11 @@ pub const BrowserContext = struct {
         // The domains this session enabled. As in Chrome, a domain's events
         // go to each session that enabled it.
         domains: std.EnumSet(Domain) = .empty,
+        // Node ids a DOM.setChildNodes event was already sent for, to this
+        // session. The target's sessions share its node ids.
+        set_child_nodes_sent: std.AutoHashMapUnmanaged(NodeRegistry.Id, void) = .empty,
 
-        pub const Domain = enum { console, log, network, runtime, webmcp };
+        pub const Domain = enum { console, dom, log, network, runtime, webmcp };
 
         /// V8 -> this session. Stamp OUR id on responses and events.
         pub fn onInspectorResponse(ctx: *anyopaque, _: u32, msg: []const u8) void {
@@ -865,6 +869,7 @@ pub const BrowserContext = struct {
         }
         self.notification.unregisterAll(attached);
         attached.inspector_session.deinit();
+        attached.set_child_nodes_sent.deinit(self.cdp.allocator);
         self.cdp.allocator.destroy(attached);
     }
 

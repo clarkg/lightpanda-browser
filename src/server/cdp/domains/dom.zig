@@ -42,6 +42,7 @@ const Allocator = std.mem.Allocator;
 pub fn processMessage(cmd: *CDP.Command) !void {
     const action = std.meta.stringToEnum(enum {
         enable,
+        disable,
         getDocument,
         performSearch,
         getSearchResults,
@@ -62,7 +63,8 @@ pub fn processMessage(cmd: *CDP.Command) !void {
     }, cmd.input.action) orelse return error.UnknownMethod;
 
     switch (action) {
-        .enable => return cmd.sendResult(null, .{}),
+        .enable => return enable(cmd),
+        .disable => return disable(cmd),
         .getDocument => return getDocument(cmd),
         .performSearch => return performSearch(cmd),
         .getSearchResults => return getSearchResults(cmd),
@@ -83,6 +85,21 @@ pub fn processMessage(cmd: *CDP.Command) !void {
     }
 }
 
+// DOM.documentUpdated goes to each session with DOM on.
+fn enable(cmd: *CDP.Command) !void {
+    if (cmd.attachedSession()) |attached| {
+        attached.domains.insert(.dom);
+    }
+    return cmd.sendResult(null, .{});
+}
+
+fn disable(cmd: *CDP.Command) !void {
+    if (cmd.attachedSession()) |attached| {
+        attached.domains.remove(.dom);
+    }
+    return cmd.sendResult(null, .{});
+}
+
 // https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-getDocument
 fn getDocument(cmd: *CDP.Command) !void {
     const Params = struct {
@@ -93,6 +110,10 @@ fn getDocument(cmd: *CDP.Command) !void {
     const params = try cmd.params(Params) orelse Params{};
 
     const target = try cmd.target();
+    // As in Chrome, asking for the document turns DOM on for the session.
+    if (cmd.attachedSession()) |attached| {
+        attached.domains.insert(.dom);
+    }
     const frame = target.mainFrame() orelse return error.FrameNotLoaded;
 
     const node = try target.node_registry.register(frame.window._document.asNode());
@@ -188,7 +209,7 @@ fn finishSearch(cmd: *CDP.Command, target: *CDP.Target, nodes: []const *DOMNode)
 fn dispatchSetChildNodes(cmd: *CDP.Command, dom_nodes: []const *DOMNode) !void {
     const arena = cmd.arena;
     const target = try cmd.target();
-    const session_id = target.session_id orelse return error.SessionIdNotLoaded;
+    const attached = cmd.attachedSession() orelse return error.SessionIdNotLoaded;
 
     var parents: std.ArrayList(*NodeRegistry.Node) = .empty;
     for (dom_nodes) |dom_node| {
@@ -197,7 +218,7 @@ fn dispatchSetChildNodes(cmd: *CDP.Command, dom_nodes: []const *DOMNode) !void {
             const parent_node = current._parent orelse break;
 
             const node = try target.node_registry.register(parent_node);
-            if (target.set_child_nodes_sent.contains(node.id)) {
+            if (attached.set_child_nodes_sent.contains(node.id)) {
                 break;
             }
             try parents.append(arena, node);
@@ -219,7 +240,7 @@ fn dispatchSetChildNodes(cmd: *CDP.Command, dom_nodes: []const *DOMNode) !void {
         // Although our above loop won't add an already-sent node to `parents`
         // this can still be true because two nodes can share the same parent node
         // so we might have just sent the node a previous iteration of this loop
-        const gop = try target.set_child_nodes_sent.getOrPut(target.cdp.allocator, node.id);
+        const gop = try attached.set_child_nodes_sent.getOrPut(target.cdp.allocator, node.id);
         if (gop.found_existing) continue;
 
         // If the node has no parent, it's the root node.
@@ -234,7 +255,7 @@ fn dispatchSetChildNodes(cmd: *CDP.Command, dom_nodes: []const *DOMNode) !void {
             .parentId = parent_node.id,
             .nodes = .{try target.nodeWriter(node, .{})},
         }, .{
-            .session_id = session_id,
+            .session_id = attached.id,
         });
     }
 }
@@ -622,7 +643,7 @@ fn requestChildNodes(cmd: *CDP.Command) !void {
 
     if (params.depth == 0) return error.InvalidParams;
     const target = try cmd.target();
-    const session_id = target.session_id orelse return error.SessionIdNotLoaded;
+    const attached = cmd.attachedSession() orelse return error.SessionIdNotLoaded;
     const node = target.node_registry.lookup_by_id.get(params.nodeId) orelse {
         return error.InvalidNode;
     };
@@ -631,7 +652,7 @@ fn requestChildNodes(cmd: *CDP.Command) !void {
         .parentId = node.id,
         .nodes = try target.nodeWriter(node, .{ .depth = params.depth, .exclude_root = true, .pierce = params.pierce }),
     }, .{
-        .session_id = session_id,
+        .session_id = attached.id,
     });
 
     return cmd.sendResult(null, .{});
