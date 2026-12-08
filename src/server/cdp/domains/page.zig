@@ -404,8 +404,14 @@ fn navigate(cmd: *CDP.Command) !void {
 
 // The session a deferred navigation reply goes to: the command's, else the
 // target's oldest one. It is chosen now, so the reply never moves to a session
-// attached later. A target with no session answers SessionIdNotLoaded.
+// attached later. A target with no session answers SessionIdNotLoaded. As in
+// Chrome, a browser session has no Page domain, so nothing navigates.
 fn replySessionId(cmd: *const CDP.Command, target: *const CDP.Target) ![]const u8 {
+    if (cmd.routing_session_id) |session_id| {
+        if (cmd.client.findBrowserSession(session_id) != null) {
+            return error.UnknownMethod;
+        }
+    }
     const oldest = target.bc.defaultSession(target, cmd.client) orelse return error.SessionIdNotLoaded;
     return cmd.routing_session_id orelse oldest.id.slice();
 }
