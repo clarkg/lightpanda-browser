@@ -869,6 +869,36 @@ test "cdp.browser: download events keep a browser session's id after it detaches
     try ctx.expectSentEvent("Browser.downloadProgress", .{ .state = "completed" }, .{ .session_id = "BSID-1" });
 }
 
+test "cdp.client: download events go to the client that set the behavior" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const download_path = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(download_path);
+
+    const bc = try ctx.loadBrowserContext(.{ .session_id = "SID-DL", .target_id = "TID-00000000DL".* });
+    const b = try ctx.addClient();
+    try b.processMessage(.{
+        .id = 1,
+        .method = "Browser.setDownloadBehavior",
+        .params = .{ .behavior = "allow", .downloadPath = download_path, .eventsEnabled = true },
+    });
+    try b.expectSentResult(null, .{ .id = 1 });
+
+    // A's session detaching leaves B's behavior.
+    try ctx.processMessage(.{ .id = 1, .method = "Target.detachFromTarget", .params = .{ .sessionId = "SID-DL" } });
+    try ctx.expectSentResult(null, .{ .id = 1 });
+    ctx.cdp().reap();
+
+    const frame = (try bc.session.createPage()).frame().?;
+    try frame.navigate("http://127.0.0.1:9582/download/report.csv", .{});
+    try testing.waitForPage(bc);
+    try b.expectSentEvent("Browser.downloadProgress", .{ .state = "completed" }, .{});
+    try ctx.expectSentCount(2);
+}
+
 test "cdp.browser: reaping a detached session keeps the download behavior a new session with its id set" {
     var ctx = try testing.context();
     defer ctx.deinit();

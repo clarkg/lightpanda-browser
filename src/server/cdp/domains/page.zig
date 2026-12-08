@@ -2478,6 +2478,25 @@ test "cdp.frame: printToPDF" {
     }
 }
 
+// Chrome keeps a stream handle with the page, not the connection: another
+// connection reads it through its own session on that page.
+test "cdp.client: another client reads a stream handle through its own session" {
+    testing.silenceLog(&.{.not_implemented});
+
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    _ = try ctx.loadBrowserContext(.{ .id = "BID-9", .session_id = "SID-A", .url = "hi.html", .target_id = "FID-000000000X".* });
+    try ctx.processMessage(.{ .id = 1, .method = "Page.printToPDF", .sessionId = "SID-A", .params = .{ .transferMode = "ReturnAsStream" } });
+    const handle = try streamHandle(&ctx, 1);
+
+    const b = try ctx.addClient();
+    try b.processMessage(.{ .id = 1, .method = "Target.attachToTarget", .params = .{ .targetId = "FID-000000000X" } });
+    try b.expectSentResult(.{ .sessionId = "SID-1" }, .{ .id = 1 });
+    try b.processMessage(.{ .id = 2, .method = "IO.read", .sessionId = "SID-1", .params = .{ .handle = handle, .size = 16 } });
+    const head = try ioReadResult(b, 2, false);
+    try testing.expectEqual("%PDF-1.4\n", head[0..9]);
+}
+
 fn pdfResult(ctx: *testing.TestContext, msg_id: i64) ![]const u8 {
     var i: usize = 0;
     while (try ctx.getSentMessage(i)) |msg| : (i += 1) {

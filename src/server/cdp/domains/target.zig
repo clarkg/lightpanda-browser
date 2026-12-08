@@ -2528,3 +2528,184 @@ test "cdp.target: detachFromTarget detaches the STARTUP placeholder after a page
     try ctx.processMessage(.{ .id = 5, .method = "Runtime.evaluate", .sessionId = "SID-1", .params = .{ .expression = "1" } });
     try ctx.expectSentResult(.{ .result = .{ .value = 1 } }, .{ .id = 5, .session_id = "SID-1" });
 }
+
+// Clients of one browser, as Chrome keeps its connections apart: a
+// session belongs to the client that made it, and another client can't name
+// it. With one client these rules never refuse anything.
+
+test "cdp.client: another client's sessions are unknown to it" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    _ = try ctx.loadBrowserContext(.{ .id = "BID-9", .session_id = "SID-A", .target_id = "TID-000000000B".*, .url = "hi.html" });
+    try ctx.processMessage(.{ .id = 1, .method = "Target.attachToBrowserTarget" });
+    try ctx.expectSentResult(.{ .sessionId = "BSID-1" }, .{ .id = 1 });
+    const a_sent = try sentCount(&ctx);
+
+    // As in Chrome: -32001 in the envelope, -32602 in Target params.
+    const b = try ctx.addClient();
+    const message = "{\"id\":1,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"1\"}}";
+    try b.processMessage(.{ .id = 1, .method = "Runtime.evaluate", .sessionId = "SID-A", .params = .{ .expression = "1" } });
+    try b.expectSentError(-32001, "Unknown sessionId", .{ .id = 1 });
+    try b.processMessage(.{ .id = 2, .method = "Target.getBrowserContexts", .sessionId = "BSID-1" });
+    try b.expectSentError(-32001, "Unknown sessionId", .{ .id = 2 });
+    try b.processMessage(.{ .id = 3, .method = "Target.sendMessageToTarget", .params = .{ .sessionId = "SID-A", .message = message } });
+    try b.expectSentError(-32602, "No session with given id", .{ .id = 3 });
+    try b.processMessage(.{ .id = 4, .method = "Target.detachFromTarget", .params = .{ .sessionId = "SID-A" } });
+    try b.expectSentError(-32602, "No session with given id", .{ .id = 4 });
+    try b.processMessage(.{ .id = 5, .method = "Target.detachFromTarget", .params = .{ .sessionId = "BSID-1" } });
+    try b.expectSentError(-32602, "No session with given id", .{ .id = 5 });
+    try b.expectSentCount(5);
+
+    // A heard nothing of it, and its sessions still answer.
+    try ctx.expectSentCount(a_sent);
+    try ctx.processMessage(.{ .id = 2, .method = "Runtime.evaluate", .sessionId = "SID-A", .params = .{ .expression = "6 * 7" } });
+    try ctx.expectSentResult(.{ .result = .{ .value = 42 } }, .{ .id = 2, .session_id = "SID-A" });
+    try ctx.processMessage(.{ .id = 3, .method = "Target.getBrowserContexts", .sessionId = "BSID-1" });
+    try ctx.expectSentResult(.{ .browserContextIds = &.{"BID-9"} }, .{ .id = 3, .session_id = "BSID-1" });
+}
+
+// A command with no session uses its own client's oldest session on the
+// first page, else gets the answer of a page nobody attached to.
+test "cdp.client: a command with no session never uses another client's session" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    _ = try ctx.loadBrowserContext(.{ .id = "BID-9", .session_id = "SID-A", .target_id = "TID-000000000B".*, .url = "hi.html" });
+    const a_sent = try sentCount(&ctx);
+    const b = try ctx.addClient();
+
+    try b.processMessage(.{ .id = 1, .method = "Runtime.evaluate", .params = .{ .expression = "1" } });
+    try b.expectSentError(-31998, "SessionNotAttached", .{ .id = 1 });
+    try b.processMessage(.{ .id = 2, .method = "Page.navigate", .params = .{ .url = "about:blank" } });
+    try b.expectSentError(-31998, "SessionIdNotLoaded", .{ .id = 2 });
+    try b.processMessage(.{ .id = 3, .method = "Target.detachFromTarget" });
+    try b.expectSentResult(null, .{ .id = 3 });
+    // A's inspector got none of them: its replies would have come to A.
+    try ctx.expectSentCount(a_sent);
+
+    try b.processMessage(.{ .id = 4, .method = "Target.attachToTarget", .params = .{ .targetId = "TID-000000000B" } });
+    try b.expectSentResult(.{ .sessionId = "SID-1" }, .{ .id = 4 });
+    try b.processMessage(.{ .id = 5, .method = "Runtime.evaluate", .params = .{ .expression = "6 * 7" } });
+    try b.expectSentResult(.{ .result = .{ .value = 42 } }, .{ .id = 5 });
+    try ctx.processMessage(.{ .id = 1, .method = "Runtime.evaluate", .params = .{ .expression = "1 + 1" } });
+    try ctx.expectSentResult(.{ .result = .{ .value = 2 } }, .{ .id = 1 });
+    try ctx.expectSentCount(a_sent + 1);
+}
+
+test "cdp.client: each client's auto-attach and discovery are its own" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    _ = try ctx.loadBrowserContext(.{});
+    const b = try ctx.addClient();
+    try ctx.processMessage(.{ .id = 1, .method = "Target.setAutoAttach", .params = auto_on });
+    try b.processMessage(.{ .id = 1, .method = "Target.setAutoAttach", .params = auto_on });
+    try b.processMessage(.{ .id = 2, .method = "Target.setDiscoverTargets", .params = .{ .discover = true } });
+
+    // Each client's root attaches the new page with a session of its own,
+    // and only B, which turned discovery on, hears of the page.
+    var a_mark = try sentCount(&ctx);
+    var b_mark = try sentCount(b);
+    try ctx.processMessage(.{ .id = 2, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
+    try std.testing.expectEqualStrings("root+SID-1", try attachLog(&ctx, a_mark));
+    try std.testing.expectEqualStrings("root+SID-2", try attachLog(b, b_mark));
+    try b.expectSentEvent("Target.targetCreated", .{ .targetInfo = .{ .url = "about:blank" } }, .{});
+    try ctx.expectSentCount(a_mark + 2);
+
+    // A turning its auto-attach off detaches only A's session.
+    a_mark = try sentCount(&ctx);
+    b_mark = try sentCount(b);
+    try ctx.processMessage(.{ .id = 3, .method = "Target.setAutoAttach", .params = auto_off });
+    try std.testing.expectEqualStrings("root-SID-1", try attachLog(&ctx, a_mark));
+    try b.expectSentCount(b_mark);
+
+    a_mark = try sentCount(&ctx);
+    try ctx.processMessage(.{ .id = 4, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
+    try std.testing.expectEqualStrings("", try attachLog(&ctx, a_mark));
+    try std.testing.expectEqualStrings("root+SID-3", try attachLog(b, b_mark));
+}
+
+test "cdp.client: each client has its own STARTUP placeholder" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const b = try ctx.addClient();
+
+    try ctx.processMessage(.{ .id = 1, .method = "Target.setAutoAttach", .params = auto_on });
+    try ctx.expectSentEvent("Target.attachedToTarget", .{ .sessionId = "STARTUP" }, .{ .index = 0 });
+    try b.expectSentCount(0);
+    try b.processMessage(.{ .id = 1, .method = "Target.setAutoAttach", .params = auto_on });
+    try b.expectSentEvent("Target.attachedToTarget", .{ .sessionId = "STARTUP" }, .{ .index = 0 });
+
+    // A closing its placeholder leaves B's.
+    try ctx.processMessage(.{ .id = 2, .method = "Target.closeTarget", .params = .{ .targetId = "TID-STARTUP" } });
+    try ctx.expectSentResult(.{ .success = true }, .{ .id = 2 });
+    try b.expectSentCount(2);
+    try b.processMessage(.{ .id = 2, .method = "Target.closeTarget", .params = .{ .targetId = "TID-STARTUP" } });
+    try b.expectSentResult(.{ .success = true }, .{ .id = 2 });
+    try b.expectSentEvent("Target.detachedFromTarget", .{ .sessionId = "STARTUP" }, .{});
+}
+
+// Chrome holds a page that two connections wait on until both resumed. Only
+// a client's own session resumes its wait, and a detach alone releases none.
+test "cdp.client: a page waits until each client's waiting attachment resumes" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    _ = try ctx.loadBrowserContext(.{});
+    const b = try ctx.addClient();
+    try ctx.processMessage(.{ .id = 1, .method = "Target.setAutoAttach", .params = auto_wait });
+    try b.processMessage(.{ .id = 1, .method = "Target.setAutoAttach", .params = auto_wait });
+
+    const a_mark = try sentCount(&ctx);
+    const b_mark = try sentCount(b);
+    try ctx.processMessage(.{ .id = 2, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
+    try std.testing.expectEqualStrings("root+SID-1!", try attachLog(&ctx, a_mark));
+    try std.testing.expectEqualStrings("root+SID-2!", try attachLog(b, b_mark));
+    const target = try testing.firstTarget(&ctx.cdp().browser_context.?);
+    try ctx.processMessage(.{ .id = 3, .method = "Page.navigate", .sessionId = "SID-1", .params = .{ .url = startup_url } });
+
+    try b.processMessage(.{ .id = 2, .method = "Runtime.runIfWaitingForDebugger", .sessionId = "SID-1" });
+    try b.expectSentError(-32001, "Unknown sessionId", .{ .id = 2 });
+    try ctx.processMessage(.{ .id = 4, .method = "Runtime.runIfWaitingForDebugger", .sessionId = "SID-1" });
+    try ctx.expectSentResult(null, .{ .id = 4, .session_id = "SID-1" });
+    try testing.expect(try navigationHeld(target));
+
+    try b.processMessage(.{ .id = 3, .method = "Runtime.runIfWaitingForDebugger", .sessionId = "SID-2" });
+    try expectNavigationRuns(target);
+    try ctx.expectSentResult(.{ .frameId = &target.target_id.? }, .{ .id = 3, .session_id = "SID-1" });
+}
+
+test "cdp.client: another client's detach releases no wait" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    _ = try ctx.loadBrowserContext(.{});
+    const b = try ctx.addClient();
+    try ctx.processMessage(.{ .id = 1, .method = "Target.setAutoAttach", .params = auto_wait });
+    try b.processMessage(.{ .id = 1, .method = "Target.setAutoAttach", .params = auto_wait });
+    try ctx.processMessage(.{ .id = 2, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
+    const target = try testing.firstTarget(&ctx.cdp().browser_context.?);
+    try ctx.processMessage(.{ .id = 3, .method = "Page.navigate", .sessionId = "SID-1", .params = .{ .url = startup_url } });
+    try ctx.processMessage(.{ .id = 4, .method = "Runtime.runIfWaitingForDebugger", .sessionId = "SID-1" });
+
+    try b.processMessage(.{ .id = 2, .method = "Target.detachFromTarget", .params = .{ .sessionId = "SID-2" } });
+    try b.expectSentResult(null, .{ .id = 2 });
+    try testing.expect(try navigationHeld(target));
+
+    // B's scope turning auto-attach off releases B's wait.
+    try b.processMessage(.{ .id = 3, .method = "Target.setAutoAttach", .params = auto_off });
+    try expectNavigationRuns(target);
+}
+
+test "cdp.client: a session's events and inspector replies go to its own client" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    _ = try ctx.loadBrowserContext(.{ .id = "BID-9", .session_id = "SID-A", .target_id = "TID-000000000B".*, .url = "hi.html" });
+    const a_sent = try sentCount(&ctx);
+    const b = try ctx.addClient();
+
+    try b.processMessage(.{ .id = 1, .method = "Target.attachToTarget", .params = .{ .targetId = "TID-000000000B" } });
+    try b.expectSentResult(.{ .sessionId = "SID-1" }, .{ .id = 1 });
+    try b.processMessage(.{ .id = 2, .method = "Runtime.enable", .sessionId = "SID-1" });
+    try b.expectSentEvent("Runtime.executionContextCreated", null, .{ .session_id = "SID-1" });
+    try b.processMessage(.{ .id = 3, .method = "Runtime.evaluate", .sessionId = "SID-1", .params = .{ .expression = "console.log('to b'), 7" } });
+    try b.expectSentEvent("Runtime.consoleAPICalled", .{ .args = .{.{ .value = "to b" }} }, .{ .session_id = "SID-1" });
+    try b.expectSentResult(.{ .result = .{ .value = 7 } }, .{ .id = 3, .session_id = "SID-1" });
+    try ctx.expectSentCount(a_sent);
+}
