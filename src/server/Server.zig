@@ -4891,6 +4891,32 @@ test "server: a joinable browser takes 16 clients at once and refuses the 17th w
     try testing.expect(version.value.object.get("result") != null);
 }
 
+// A server out of connections stops accepting until one ends. A joined
+// client's leave ends one, so the server accepts again.
+test "server: a server out of connections accepts again once a joined client leaves" {
+    var lt = try LoopTest.init();
+    defer lt.deinit();
+    var browser = try lt.postBrowser("");
+    var a = try LoopClient.rejoin(&lt, browser.path());
+    defer a.deinit();
+    var b = try LoopClient.open(&lt, browser.path());
+    defer b.deinit();
+
+    lt.server.max_connections = lt.server.liveConnections();
+    const waiting = try sys_net.connect(&lt.address);
+    defer sys_net.close(waiting);
+    try sys_net.writeAll(waiting, "GET /json/version HTTP/1.1\r\n\r\n");
+    lt.runFor(50);
+    try testing.expect(lt.server.listener_paused);
+
+    try b.sendFrame(8, "");
+    _ = try b.readToEnd();
+    lt.runFor(300);
+    var pfd = [_]posix.pollfd{.{ .fd = waiting, .events = posix.POLL.IN, .revents = 0 }};
+    try testing.expectEqual(1, try posix.poll(&pfd, 0));
+    try lt.expectResponse(waiting, "HTTP/1.1 200 OK\r\n");
+}
+
 // A bad id answers like a path that doesn't exist, whatever is wrong with it.
 // WebDriver's /session/{id} doesn't resolve a browser, nor the reverse.
 test "server: a wrong, malformed or deleted browser id gets 404" {
