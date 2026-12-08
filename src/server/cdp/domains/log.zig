@@ -86,7 +86,7 @@ pub fn sendWarning(cmd: *CDP.Command, text: []const u8) !void {
         .level = "warning",
         .text = text,
         .timestamp = lp.datetime.milliTimestamp(.real),
-    } }, .{ .session_id = attached.id });
+    } }, .{ .session_id = attached.id.slice() });
 }
 
 // A response with an error status, reported when it arrives, as Chrome's

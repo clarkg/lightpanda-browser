@@ -255,7 +255,7 @@ fn dispatchSetChildNodes(cmd: *CDP.Command, dom_nodes: []const *DOMNode) !void {
             .parentId = parent_node.id,
             .nodes = .{try target.nodeWriter(node, .{})},
         }, .{
-            .session_id = attached.id,
+            .session_id = attached.id.slice(),
         });
     }
 }
@@ -652,7 +652,7 @@ fn requestChildNodes(cmd: *CDP.Command) !void {
         .parentId = node.id,
         .nodes = try target.nodeWriter(node, .{ .depth = params.depth, .exclude_root = true, .pierce = params.pierce }),
     }, .{
-        .session_id = attached.id,
+        .session_id = attached.id.slice(),
     });
 
     return cmd.sendResult(null, .{});

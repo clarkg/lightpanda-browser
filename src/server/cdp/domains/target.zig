@@ -297,11 +297,11 @@ fn attachToTarget(cmd: *CDP.Command) !void {
     const session = try bc.attachSession(target, cmd.cdp.session_id_gen.next(), parent_id);
 
     try cmd.sendEvent("Target.attachedToTarget", AttachToTarget{
-        .sessionId = session.id,
+        .sessionId = session.id.slice(),
         .targetInfo = targetInfo(target).?,
-    }, .{ .session_id = parent_id });
+    }, .{ .session_id = session.parentId() });
 
-    return cmd.sendResult(.{ .sessionId = session.id }, .{});
+    return cmd.sendResult(.{ .sessionId = session.id.slice() }, .{});
 }
 
 fn attachToBrowserTarget(cmd: *CDP.Command) !void {
@@ -309,11 +309,11 @@ fn attachToBrowserTarget(cmd: *CDP.Command) !void {
     // As in Chrome, each call opens a session of its own. Browser-target
     // sessions are independent from page-target sessions and can be created
     // before a browser context exists.
-    const session_id = try cdp.browser_session_arena.allocator().dupe(u8, cdp.browser_session_id_gen.next());
-    try cdp.browser_sessions.put(cdp.allocator, session_id, .{});
+    const session_id: CDP.SessionId = .init(cdp.browser_session_id_gen.next());
+    try cdp.browser_sessions.append(cdp.allocator, .{ .id = session_id });
 
     try cmd.sendEvent("Target.attachedToTarget", AttachToTarget{
-        .sessionId = session_id,
+        .sessionId = session_id.slice(),
         .targetInfo = TargetInfo{
             .targetId = "browser",
             .title = "",
@@ -324,7 +324,7 @@ fn attachToBrowserTarget(cmd: *CDP.Command) !void {
         },
     }, .{});
 
-    return cmd.sendResult(.{ .sessionId = session_id }, .{});
+    return cmd.sendResult(.{ .sessionId = session_id.slice() }, .{});
 }
 
 fn closeTarget(cmd: *CDP.Command) !void {
@@ -425,14 +425,13 @@ fn detachFromTarget(cmd: *CDP.Command) !void {
     // A browser session's detach ends its scope. The other browser sessions
     // and the root keep theirs.
     if (params.sessionId) |session_id| {
-        if (cmd.cdp.browser_sessions.getIndex(session_id)) |i| {
-            const scope_id = cmd.cdp.browser_sessions.keys()[i];
-            cmd.cdp.browser_sessions.orderedRemoveAt(i);
+        if (cmd.cdp.findBrowserSession(session_id)) |i| {
+            const scope_id = cmd.cdp.browser_sessions.orderedRemove(i).id;
             if (cmd.browser_context) |bc| {
-                bc.endScope(scope_id);
+                bc.endScope(scope_id.slice());
             }
             try cmd.sendEvent("Target.detachedFromTarget", .{
-                .sessionId = scope_id,
+                .sessionId = scope_id.slice(),
             }, .{});
             return cmd.sendResult(null, .{});
         }
@@ -456,20 +455,17 @@ fn detachFromTarget(cmd: *CDP.Command) !void {
         else
             cmd.target() catch break :blk null;
         const oldest = bc.defaultSession(target) orelse break :blk null;
-        break :blk oldest.id;
+        break :blk oldest.id.slice();
     };
 
     if (requested_session_id) |requested| {
         const session = bc.attached_sessions.get(requested) orelse {
             return cmd.sendError(-32602, "No session with given id", .{});
         };
-        const session_id = session.id;
-        const parent_id = session.parent_id;
-
         try cmd.sendEvent("Target.detachedFromTarget", .{
-            .sessionId = session_id,
-        }, .{ .session_id = parent_id });
-        _ = bc.detachSession(session_id);
+            .sessionId = session.id.slice(),
+        }, .{ .session_id = session.parentId() });
+        _ = bc.detachSession(session.id.slice());
     }
 
     return cmd.sendResult(null, .{});
@@ -604,8 +600,8 @@ fn setAutoAttach(cmd: *CDP.Command) !void {
 fn commandScope(cmd: *const CDP.Command) ?CDP.ScopeRef {
     const cdp = cmd.cdp;
     const session_id = cmd.routing_session_id orelse return .{ .id = null, .scope = &cdp.root_scope };
-    const i = cdp.browser_sessions.getIndex(session_id) orelse return null;
-    return .{ .id = cdp.browser_sessions.keys()[i], .scope = &cdp.browser_sessions.values()[i] };
+    const browser_session = &cdp.browser_sessions.items[cdp.findBrowserSession(session_id) orelse return null];
+    return .{ .id = browser_session.id.slice(), .scope = &browser_session.scope };
 }
 
 // Attaches `target` with a session of `scope_id`'s own, and reports it on
@@ -618,7 +614,7 @@ fn autoAttach(cdp: *CDP, bc: *CDP.BrowserContext, target: *CDP.Target, scope_id:
         try target.addDebuggerWait(attached);
     }
     try cdp.sendEvent("Target.attachedToTarget", AttachToTarget{
-        .sessionId = attached.id,
+        .sessionId = attached.id.slice(),
         .targetInfo = targetInfo(target).?,
         .waitingForDebugger = wait,
     }, .{ .session_id = scope_id });

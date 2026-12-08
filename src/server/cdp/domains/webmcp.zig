@@ -72,7 +72,7 @@ fn enable(cmd: *CDP.Command) !void {
                 .frame_id = id.toFrameId(frame._frame_id),
                 .tools = tools,
             };
-            try cmd.sendEvent("WebMCP.toolsAdded", .{ .tools = writer }, .{ .session_id = attached.id });
+            try cmd.sendEvent("WebMCP.toolsAdded", .{ .tools = writer }, .{ .session_id = attached.id.slice() });
         }
     }
 

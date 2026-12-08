@@ -249,12 +249,12 @@ pub fn close(self: *Target) !void {
             }
             try cdp.sendEvent("Inspector.detached", .{
                 .reason = "Render process gone.",
-            }, .{ .session_id = session.id });
+            }, .{ .session_id = session.id.slice() });
             try cdp.sendEvent("Target.detachedFromTarget", .{
                 .targetId = &target_id,
-                .sessionId = session.id,
+                .sessionId = session.id.slice(),
                 .reason = "Render process gone.",
-            }, .{ .session_id = session.parent_id });
+            }, .{ .session_id = session.parentId() });
         }
     }
     try cdp.sendDiscoveryEvent("Target.targetDestroyed", .{ .targetId = &target_id });
@@ -491,7 +491,7 @@ pub fn enabled(self: *const Target, domain: AttachedSession.Domain) bool {
 pub fn emit(self: *Target, domain: AttachedSession.Domain, method: []const u8, params: anytype) !void {
     var it = self.sessionsWith(domain);
     while (it.next()) |attached| {
-        try self.cdp.sendEvent(method, params, .{ .session_id = attached.id });
+        try self.cdp.sendEvent(method, params, .{ .session_id = attached.id.slice() });
     }
 }
 
@@ -627,7 +627,7 @@ fn onLogResponseHeaderDone(ctx: *anyopaque, msg: *const Notification.ResponseHea
     if (attached.state == .detached or !self.ownsTransfer(msg.transfer)) return;
     const arena = self.bc.acquireNotificationArena();
     defer self.bc.releaseNotificationArena();
-    return @import("domains/log.zig").httpResponseHeaderDone(arena, self, attached.id, msg);
+    return @import("domains/log.zig").httpResponseHeaderDone(arena, self, attached.id.slice(), msg);
 }
 
 fn onLogRequestFail(ctx: *anyopaque, msg: *const Notification.RequestFail) !void {
@@ -636,7 +636,7 @@ fn onLogRequestFail(ctx: *anyopaque, msg: *const Notification.RequestFail) !void
     if (attached.state == .detached or !self.ownsTransfer(msg.transfer)) return;
     const arena = self.bc.acquireNotificationArena();
     defer self.bc.releaseNotificationArena();
-    return @import("domains/log.zig").httpRequestFail(arena, self, attached.id, msg);
+    return @import("domains/log.zig").httpRequestFail(arena, self, attached.id.slice(), msg);
 }
 
 // V8 keeps each session's Runtime.enable. The console calls and uncaught
@@ -679,20 +679,20 @@ pub fn webmcpDisable(self: *Target, attached: *AttachedSession) void {
 }
 
 pub const DebuggerWait = struct {
-    session_id: []const u8,
+    session_id: CDP.SessionId,
     // The scope that auto-attached the session: a browser session's id, or
     // null for the root.
-    scope_id: ?[]const u8,
+    scope_id: ?CDP.SessionId,
 
     pub const Match = union(enum) {
         session: []const u8,
         scope: ?[]const u8,
     };
 
-    fn matches(self: DebuggerWait, match: Match) bool {
+    fn matches(self: *const DebuggerWait, match: Match) bool {
         return switch (match) {
-            .session => |id| std.mem.eql(u8, self.session_id, id),
-            .scope => |id| CDP.optionalEql(self.scope_id, id),
+            .session => |id| std.mem.eql(u8, self.session_id.slice(), id),
+            .scope => |id| CDP.optionalEql(if (self.scope_id) |*scope_id| scope_id.slice() else null, id),
         };
     }
 };

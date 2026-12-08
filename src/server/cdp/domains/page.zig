@@ -158,8 +158,8 @@ fn setLifecycleEventsEnabled(cmd: *CDP.Command) !void {
             const loader_id = &id.toLoaderId(frame._loader_id);
 
             const now = lp.datetime.timestamp(.boot);
-            try sendLifecycleEvent(target, attached.id, "DOMContentLoaded", now, frame_id, loader_id);
-            try sendLifecycleEvent(target, attached.id, "load", now, frame_id, loader_id);
+            try sendLifecycleEvent(target, attached.id.slice(), "DOMContentLoaded", now, frame_id, loader_id);
+            try sendLifecycleEvent(target, attached.id.slice(), "load", now, frame_id, loader_id);
 
             // Dispatch network events only for complete page, ie. w/ real nav
             // done.
@@ -169,13 +169,13 @@ fn setLifecycleEventsEnabled(cmd: *CDP.Command) !void {
                 const http_buffered = http_client.dispatch_count;
                 const total_network_activity = http_active + http_buffered + http_client.intercepted;
                 if (frame._notified_network_almost_idle.check(total_network_activity <= 2)) {
-                    try sendLifecycleEvent(target, attached.id, "networkAlmostIdle", now, frame_id, loader_id);
+                    try sendLifecycleEvent(target, attached.id.slice(), "networkAlmostIdle", now, frame_id, loader_id);
                 }
                 if (frame._notified_network_idle.check(total_network_activity == 0)) {
-                    try sendLifecycleEvent(target, attached.id, "networkIdle", now, frame_id, loader_id);
+                    try sendLifecycleEvent(target, attached.id.slice(), "networkIdle", now, frame_id, loader_id);
                 }
                 if (frame.checkSettled()) {
-                    try sendLifecycleEvent(target, attached.id, "settled", now, frame_id, loader_id);
+                    try sendLifecycleEvent(target, attached.id.slice(), "settled", now, frame_id, loader_id);
                 }
             }
         },
@@ -411,7 +411,7 @@ fn navigate(cmd: *CDP.Command) !void {
 // attached later. A target with no session answers SessionIdNotLoaded.
 fn replySessionId(cmd: *const CDP.Command, target: *const CDP.Target) ![]const u8 {
     const oldest = target.bc.defaultSession(target) orelse return error.SessionIdNotLoaded;
-    return cmd.routing_session_id orelse oldest.id;
+    return cmd.routing_session_id orelse oldest.id.slice();
 }
 
 const cdp_referrer_policies = std.StaticStringMap(referrer.Policy).initComptime(.{
@@ -981,7 +981,7 @@ fn emitLifecycleEvent(target: *CDP.Target, name: []const u8, timestamp: u64, fra
     var it = target.sessionsWith(.lifecycle);
     while (it.next()) |attached| {
         if (attached.domains.contains(.page)) {
-            try sendLifecycleEvent(target, attached.id, name, timestamp, frame_id, loader_id);
+            try sendLifecycleEvent(target, attached.id.slice(), name, timestamp, frame_id, loader_id);
         }
     }
 }

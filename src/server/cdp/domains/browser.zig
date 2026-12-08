@@ -129,7 +129,7 @@ fn setDownloadBehavior(cmd: *CDP.Command) !void {
     // stay sessionless when asked at the browser level (as Playwright does).
     bc.download_session_id = blk: {
         const sid = cmd.input.session_id orelse break :blk null;
-        break :blk cmd.cdp.resolveSessionId(sid);
+        break :blk .init(cmd.cdp.resolveSessionId(sid) orelse break :blk null);
     };
 
     if (session.download_events_enabled) {
@@ -154,7 +154,7 @@ pub fn downloadWillBegin(bc: *CDP.BrowserContext, event: *const Notification.Dow
         // Not in Chrome's event; clients can't otherwise get the type of a
         // download, e.g. one streamed as LP.downloadData (issue #3861).
         .contentType = event.content_type,
-    }, .{ .session_id = bc.download_session_id });
+    }, .{ .session_id = bc.downloadSessionId() });
 }
 
 // https://chromedevtools.github.io/devtools-protocol/tot/Browser/#event-downloadProgress
@@ -169,7 +169,7 @@ pub fn downloadProgress(bc: *CDP.BrowserContext, msg: *const Notification.Downlo
             .completed => "completed",
             .canceled => "canceled",
         },
-    }, .{ .session_id = bc.download_session_id });
+    }, .{ .session_id = bc.downloadSessionId() });
 }
 
 fn getWindowForTarget(cmd: *CDP.Command) !void {
@@ -701,7 +701,7 @@ test "cdp.browser: setDownloadBehavior writes an <a download> to disk and emits 
         },
     });
     try ctx.expectSentResult(null, .{ .id = 44 });
-    try testing.expectEqualSlices(u8, "SID-DL", bc.download_session_id.?);
+    try testing.expectEqualSlices(u8, "SID-DL", bc.downloadSessionId().?);
 
     try clickDownloadLink(&ctx, bc, 45, "csv");
     // The guid is random, so it's omitted from these subset matches.
@@ -814,7 +814,7 @@ test "cdp.browser: detaching the download session resets the download behavior" 
         .params = .{ .behavior = "stream", .eventsEnabled = true },
     });
     try ctx.expectSentResult(null, .{ .id = 51 });
-    try testing.expectEqualSlices(u8, "SID-DL", bc.download_session_id.?);
+    try testing.expectEqualSlices(u8, "SID-DL", bc.downloadSessionId().?);
 
     // Like Chrome, which drops the behavior along with the session that set
     // it, so events never go to a sessionId the client dropped.
@@ -901,7 +901,7 @@ test "cdp.browser: reaping a detached session keeps the download behavior a new 
     try ctx.expectSentResult(null, .{ .id = 63 });
 
     ctx.cdp().reap();
-    try testing.expectEqualSlices(u8, "SID-DL", bc.download_session_id orelse "none");
+    try testing.expectEqualSlices(u8, "SID-DL", bc.downloadSessionId() orelse "none");
     try testing.expectEqual(.stream, bc.session.download_behavior);
     try testing.expectEqual(true, bc.session.download_events_enabled);
 }

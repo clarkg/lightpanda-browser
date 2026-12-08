@@ -387,7 +387,7 @@ pub fn firstTarget(bc: *const CDP.BrowserContext) !*CDP.Target {
 
 // The id of the oldest session on `target`, which commands with no session use.
 pub fn defaultSessionId(target: *const CDP.Target) []const u8 {
-    return target.bc.defaultSession(target).?.id;
+    return target.bc.defaultSession(target).?.id.slice();
 }
 
 pub fn waitForPage(bc: *CDP.BrowserContext) !void {

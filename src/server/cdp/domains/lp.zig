@@ -80,7 +80,7 @@ pub fn downloadData(bc: *CDP.BrowserContext, msg: *const lp.Notification.Downloa
     return bc.cdp.sendEvent("LP.downloadData", .{
         .guid = msg.guid,
         .data = Base64Body{ .data = msg.data },
-    }, .{ .session_id = bc.download_session_id });
+    }, .{ .session_id = bc.downloadSessionId() });
 }
 
 fn version(cmd: *CDP.Command) !void {

@@ -60,7 +60,7 @@ pub fn processMessage(cmd: *CDP.Command) !void {
             if (cmd.routing_session_id) |session_id| {
                 if (cmd.browser_context) |bc| {
                     if (bc.attached_sessions.get(session_id)) |attached| {
-                        attached.target.releaseDebuggerWaits(.{ .session = attached.id });
+                        attached.target.releaseDebuggerWaits(.{ .session = attached.id.slice() });
                     }
                 }
             }
@@ -195,7 +195,7 @@ pub fn consoleMessage(arena: Allocator, target: *CDP.Target, event: *const Notif
             .timestamp = event.timestamp,
             .executionContextId = context_id,
             .args = args,
-        }, .{ .session_id = attached.id });
+        }, .{ .session_id = attached.id.slice() });
     }
 }
 
@@ -253,7 +253,7 @@ pub fn exceptionThrown(arena: Allocator, target: *CDP.Target, event: *const Noti
                 .exception = try .init(arena, &attached.inspector_session, local, value),
                 .executionContextId = context_id,
             },
-        }, .{ .session_id = attached.id });
+        }, .{ .session_id = attached.id.slice() });
     }
 }
 

@@ -196,7 +196,7 @@ fn pauseAt(arena: Allocator, target: *CDP.Target, attached: *AttachedSession, st
             .request = request,
             .resourceType = resource_type,
             .networkId = network_id,
-        }, .{ .session_id = attached.id }),
+        }, .{ .session_id = attached.id.slice() }),
         // The stage is told by the fields present: a network failure carries
         // responseErrorReason, a response (final or redirect) its status and headers.
         .response => switch (transfer._response_pause) {
@@ -207,7 +207,7 @@ fn pauseAt(arena: Allocator, target: *CDP.Target, attached: *AttachedSession, st
                 .resourceType = resource_type,
                 .responseErrorReason = cdpErrorReason(failure.err),
                 .networkId = network_id,
-            }, .{ .session_id = attached.id }),
+            }, .{ .session_id = attached.id.slice() }),
             .final, .cached, .redirect => {
                 const head = transfer.res.header orelse return error.MissingResponseHead;
                 try target.cdp.sendEvent("Fetch.requestPaused", .{
@@ -219,7 +219,7 @@ fn pauseAt(arena: Allocator, target: *CDP.Target, attached: *AttachedSession, st
                     .responseStatusText = SafeString.wrap(transfer.statusText() orelse ""),
                     .responseHeaders = HeaderEntriesWriter{ .headers = transfer.responseHeaders() },
                     .networkId = network_id,
-                }, .{ .session_id = attached.id });
+                }, .{ .session_id = attached.id.slice() });
             },
         },
         .auth => {
@@ -236,7 +236,7 @@ fn pauseAt(arena: Allocator, target: *CDP.Target, attached: *AttachedSession, st
                     .realm = challenge.realm orelse "",
                 },
                 .networkId = network_id,
-            }, .{ .session_id = attached.id });
+            }, .{ .session_id = attached.id.slice() });
         },
     }
 
@@ -245,7 +245,7 @@ fn pauseAt(arena: Allocator, target: *CDP.Target, attached: *AttachedSession, st
         .stage = stage,
         .id = transfer.id,
         .url = transfer.req.url,
-        .session_id = attached.id,
+        .session_id = attached.id.slice(),
     });
 }
 
