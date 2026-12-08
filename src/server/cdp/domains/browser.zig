@@ -828,3 +828,40 @@ test "cdp.browser: detaching the download session resets the download behavior" 
     try testing.expectEqual(.deny, bc.session.download_behavior);
     try testing.expectEqual(false, bc.session.download_events_enabled);
 }
+
+test "cdp.browser: reaping a detached session keeps the download behavior a new session with its id set" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .session_id = "SID-DL" });
+
+    try ctx.processMessage(.{
+        .id = 61,
+        .method = "Browser.setDownloadBehavior",
+        .sessionId = "SID-DL",
+        .params = .{ .behavior = "stream", .eventsEnabled = true },
+    });
+    try ctx.expectSentResult(null, .{ .id = 61 });
+    try ctx.processMessage(.{
+        .id = 62,
+        .method = "Target.detachFromTarget",
+        .params = .{ .sessionId = "SID-DL" },
+    });
+    try ctx.expectSentResult(null, .{ .id = 62 });
+
+    // Before the reap frees the old session, a new one takes its id and the
+    // download behavior.
+    _ = try bc.attachSession(try testing.firstTarget(bc), "SID-DL", null);
+    try ctx.processMessage(.{
+        .id = 63,
+        .method = "Browser.setDownloadBehavior",
+        .sessionId = "SID-DL",
+        .params = .{ .behavior = "stream", .eventsEnabled = true },
+    });
+    try ctx.expectSentResult(null, .{ .id = 63 });
+
+    ctx.cdp().reap();
+    try testing.expectEqualSlices(u8, "SID-DL", bc.download_session_id orelse "none");
+    try testing.expectEqual(.stream, bc.session.download_behavior);
+    try testing.expectEqual(true, bc.session.download_events_enabled);
+}

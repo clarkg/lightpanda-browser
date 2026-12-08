@@ -972,7 +972,9 @@ pub const BrowserContext = struct {
     }
 
     fn destroySession(self: *BrowserContext, attached: *AttachedSession) void {
-        if (self.dropDownloadBehavior(attached)) {
+        // A detached session dropped its download behavior in phase 1. By
+        // now a new session may own it under the same id.
+        if (attached.state == .live and self.dropDownloadBehavior(attached)) {
             self.downloadEventsDisable();
         }
         if (attached.fetch) |*state| {
