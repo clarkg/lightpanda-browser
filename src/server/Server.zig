@@ -5466,3 +5466,30 @@ test "server: 500 clients joining and leaving around one that stays leave nothin
     var buf: [32]u8 = undefined;
     try testing.expectEqualSlices(u8, "2", try stays.evaluate(page.session(), "1 + 1", &buf));
 }
+
+// A leave frees its client and hands its link back (CDP.reap) between the
+// worker's ticks. With a page open a tick waits on it for up to a second, so
+// that wait ends as soon as a client has left: its socket closes and its
+// slot is free at once, not up to a second later.
+test "server: a client that leaves while a page is open is let go at once" {
+    var lt = try LoopTest.init();
+    defer lt.deinit();
+    var browser = try lt.postBrowser("");
+    var stays = try LoopClient.rejoin(&lt, browser.path());
+    defer stays.deinit();
+    var page = try stays.newPage(test_page);
+    try stays.waitLoaded(page.session());
+
+    const start = lp.datetime.milliTimestamp(.boot);
+    for (0..10) |_| {
+        var c = try LoopClient.open(&lt, browser.path());
+        defer c.deinit();
+        const version = try c.command("Browser.getVersion", "{}", null);
+        version.deinit();
+        try c.sendFrame(8, "");
+        _ = try c.readToEnd();
+    }
+    // Each cycle takes milliseconds; a cycle that waits out the tick takes
+    // up to a second.
+    try testing.expect(lp.datetime.milliTimestamp(.boot) - start < 2000);
+}
