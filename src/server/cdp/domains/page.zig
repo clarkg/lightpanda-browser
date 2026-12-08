@@ -1808,6 +1808,92 @@ test "cdp.page: lifecycle settled follows load once the page's tracked work is d
     try testing.expectEqual(before, try lifecycleCount(&ctx, "settled"));
 }
 
+// As in Chrome, Page events go to each session that sent Page.enable, until
+// it sends Page.disable. A session that never enabled Page gets none.
+test "cdp.page: Page events go to each session that enabled Page" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-PE", .url = "cdp/dom1.html", .target_id = "FID-00000000PE".*, .session_id = "SID-PRIMARY" });
+    const target = try testing.firstTarget(bc);
+    _ = try bc.attachSession(target, "SID-AUX", null);
+
+    // Only the second session enables Page.
+    try ctx.processMessage(.{ .id = 1, .method = "Page.enable", .sessionId = "SID-AUX" });
+    try navigateDom1(&ctx, target, 2, "?aux");
+    try expectPageEvents(&ctx, "SID-PRIMARY", 0);
+    try expectPageEvents(&ctx, "SID-AUX", 1);
+
+    // The first enables it too.
+    try ctx.processMessage(.{ .id = 3, .method = "Page.enable", .sessionId = "SID-PRIMARY" });
+    try navigateDom1(&ctx, target, 4, "?both");
+    try expectPageEvents(&ctx, "SID-PRIMARY", 1);
+    try expectPageEvents(&ctx, "SID-AUX", 2);
+
+    // The second disables it. The first keeps getting them.
+    try ctx.processMessage(.{ .id = 5, .method = "Page.disable", .sessionId = "SID-AUX" });
+    try ctx.expectSentResult(null, .{ .id = 5, .session_id = "SID-AUX" });
+    try navigateDom1(&ctx, target, 6, "?primary");
+    try expectPageEvents(&ctx, "SID-PRIMARY", 2);
+    try expectPageEvents(&ctx, "SID-AUX", 2);
+}
+
+// As in Chrome, Page.setLifecycleEventsEnabled replays the document's
+// lifecycle to the session that asked, with or without Page on. Live
+// lifecycle events go to each session with both Page and lifecycle events on,
+// and Page.disable turns lifecycle events off too.
+test "cdp.page: lifecycle events go to each session that enabled them and Page" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-LC", .url = "cdp/dom1.html", .target_id = "FID-00000000LC".*, .session_id = "SID-PRIMARY" });
+    const target = try testing.firstTarget(bc);
+    _ = try bc.attachSession(target, "SID-AUX", null);
+
+    // The second session turns lifecycle events on without Page: the replay
+    // goes to it alone.
+    try ctx.processMessage(.{ .id = 1, .method = "Page.setLifecycleEventsEnabled", .sessionId = "SID-AUX", .params = .{ .enabled = true } });
+    try ctx.expectSentResult(null, .{ .id = 1, .session_id = "SID-AUX" });
+    try testing.expectEqual(0, try ctx.countSentEvents("Page.lifecycleEvent", "SID-PRIMARY"));
+    const replayed = try ctx.countSentEvents("Page.lifecycleEvent", "SID-AUX");
+    try testing.expect(replayed > 0);
+
+    // Without Page, no live ones.
+    try navigateDom1(&ctx, target, 2, "?lifecycle");
+    try testing.expectEqual(replayed, try ctx.countSentEvents("Page.lifecycleEvent", "SID-AUX"));
+
+    // With Page too, live ones. The first session, with Page alone, gets none.
+    try ctx.processMessage(.{ .id = 3, .method = "Page.enable", .sessionId = "SID-AUX" });
+    try ctx.processMessage(.{ .id = 4, .method = "Page.enable", .sessionId = "SID-PRIMARY" });
+    try navigateDom1(&ctx, target, 5, "?both");
+    try testing.expectEqual(0, try ctx.countSentEvents("Page.lifecycleEvent", "SID-PRIMARY"));
+    const live = try ctx.countSentEvents("Page.lifecycleEvent", "SID-AUX");
+    try testing.expect(live > replayed);
+
+    // Enabling Page again after Page.disable brings back Page events only.
+    try ctx.processMessage(.{ .id = 6, .method = "Page.disable", .sessionId = "SID-AUX" });
+    try ctx.processMessage(.{ .id = 7, .method = "Page.enable", .sessionId = "SID-AUX" });
+    try navigateDom1(&ctx, target, 8, "?disabled");
+    try testing.expectEqual(live, try ctx.countSentEvents("Page.lifecycleEvent", "SID-AUX"));
+    try testing.expectEqual(2, try ctx.countSentEvents("Page.loadEventFired", "SID-AUX"));
+}
+
+// Navigates the target to cdp/dom1.html plus `query` from its first session.
+fn navigateDom1(ctx: *testing.TestContext, target: *CDP.Target, msg_id: usize, comptime query: []const u8) !void {
+    try ctx.processMessage(.{ .id = msg_id, .method = "Page.navigate", .sessionId = target.session_id.?, .params = .{
+        .url = "http://127.0.0.1:9582/src/browser/tests/cdp/dom1.html" ++ query,
+    } });
+    var runner = target.session.runner(.{});
+    try runner.waitForFrame(target.frame_id.?, 2000, .{ .until = .done });
+}
+
+// `session_id` got each Page event of a navigation `count` times.
+fn expectPageEvents(ctx: *testing.TestContext, session_id: []const u8, count: usize) !void {
+    for ([_][]const u8{ "Page.frameStartedLoading", "Page.frameNavigated", "Page.domContentEventFired", "Page.loadEventFired" }) |method| {
+        try testing.expectEqual(count, try ctx.countSentEvents(method, session_id));
+    }
+}
+
 fn lastLifecycleIndex(ctx: *testing.TestContext, name: []const u8) !usize {
     var found: ?usize = null;
     var i: usize = 0;
