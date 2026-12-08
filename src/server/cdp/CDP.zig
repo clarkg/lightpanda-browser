@@ -156,7 +156,7 @@ pub fn sendDiscoveryEvent(self: *CDP, method: []const u8, params: anytype) !void
     }
     const bc = if (self.browser_context) |*bc| bc else return;
     for (bc.attached_sessions.values()) |attached| {
-        if (attached.discover) {
+        if (attached.state == .live and attached.discover) {
             try attached.sendEvent(method, params);
         }
     }
