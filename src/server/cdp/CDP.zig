@@ -274,6 +274,7 @@ pub fn join(self: *CDP, link: *Link) bool {
     };
     // A client that can't take what it's sent leaves, and the others go on.
     link.shared = true;
+    link.heartbeat = &self.browser.http_client.heartbeat;
     return true;
 }
 

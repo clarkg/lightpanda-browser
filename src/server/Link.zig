@@ -30,6 +30,7 @@ const CDP = @import("cdp/CDP.zig");
 const Server = @import("Server.zig");
 const BiDi = @import("bidi/BiDi.zig");
 const Driver = @import("Driver.zig");
+const Watchdog = @import("../Watchdog.zig");
 const json_input = @import("json_input.zig");
 
 const posix = std.posix;
@@ -78,6 +79,10 @@ closed: bool,
 // The loop then sees the socket shut and pushes its .disconnect, and the
 // client leaves.
 shared: bool,
+// A shared link's: the browser's watchdog heartbeat. A wait on the peer is no
+// page stall, so the watchdog, which would end the browser for every client,
+// doesn't count it.
+heartbeat: ?*Watchdog.Heartbeat,
 
 // The loop's, set when it adds the link to its worker (Server.addLink): a
 // link the loop hands over has them before the worker pops its .link, and
@@ -124,6 +129,7 @@ pub fn init(
         .max_inbox_backlog = @as(usize, config.cdpMaxMessageSize()) * INBOX_BACKLOG_MESSAGES,
         .closed = false,
         .shared = false,
+        .heartbeat = null,
         .client = Inbox.no_client,
         .worker = undefined,
         .server_node = .{},
@@ -208,6 +214,8 @@ fn write(self: *Link, data: []const u8) !void {
                 const timeout_ms: u64 = @intCast(self.send_timeout_ms);
                 const wait_ms: i32 = if (self.shared) @intCast(timeout_ms -| self.stalled_ms) else self.send_timeout_ms;
                 var fds = [_]posix.pollfd{.{ .fd = socket, .events = posix.POLL.OUT, .revents = 0 }};
+                if (self.heartbeat) |heartbeat| heartbeat.enterWait();
+                defer if (self.heartbeat) |heartbeat| heartbeat.exitWait();
                 const start = lp.datetime.milliTimestamp(.boot);
                 const ready = wait_ms > 0 and (try posix.poll(&fds, wait_ms)) != 0;
                 if (self.shared) {
