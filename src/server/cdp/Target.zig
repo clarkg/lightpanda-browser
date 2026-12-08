@@ -230,7 +230,9 @@ fn deinitIsolatedWorlds(self: *Target) void {
 // the target; shared by Target.closeTarget, Page.close and
 // Target.disposeBrowserContext.
 // Drivers settle page.close() on detachedFromTarget and drop the target
-// on targetDestroyed, so both are sent.
+// on targetDestroyed, so both are sent. As in Chrome, the sessions detach
+// first: nothing is sent on a session after its detach, so the target's own
+// sessions don't get its targetDestroyed.
 // The sessions are detached and the page closed even if sending an event
 // fails: the target is freed either way, and nothing may be left pointing
 // to it.
@@ -239,14 +241,15 @@ pub fn close(self: *Target) !void {
     const cdp = self.cdp;
     const bc = self.bc;
     defer {
-        bc.detachTargetSessions(self);
         if (self.pageHandle()) |handle| {
             handle.close();
         }
         self.deinitIsolatedWorlds();
         self.target_id = null;
     }
-    if (self.target_id) |*target_id| {
+    const target_id = self.target_id orelse return bc.detachTargetSessions(self);
+    {
+        defer bc.detachTargetSessions(self);
         for (bc.attached_sessions.values()) |session| {
             if (session.target != self) {
                 continue;
@@ -255,13 +258,13 @@ pub fn close(self: *Target) !void {
                 .reason = "Render process gone.",
             }, .{ .session_id = session.id });
             try cdp.sendEvent("Target.detachedFromTarget", .{
-                .targetId = target_id,
+                .targetId = &target_id,
                 .sessionId = session.id,
                 .reason = "Render process gone.",
             }, .{ .session_id = session.parent_id });
         }
-        try cdp.sendDiscoveryEvent("Target.targetDestroyed", .{ .targetId = target_id });
     }
+    try cdp.sendDiscoveryEvent("Target.targetDestroyed", .{ .targetId = &target_id });
 }
 
 pub fn pageHandle(self: *const Target) ?Session.PageHandle {
