@@ -282,7 +282,10 @@ fn tick(self: *const Driver) !bool {
     }
 
     // No active page yet (or a teardown is in flight). Fall back to ticking
-    // the http client directly so commands still get dispatched.
+    // the http client directly so commands still get dispatched. No JS runs
+    // here, so this arms the watchdog as a Runner tick does: a command in this
+    // drain that makes a page and runs its script is watched.
+    self.browser.http_client.heartbeat.touch();
     _ = self.browser.http_client.tick(wait_ms) catch |err| switch (err) {
         error.ClientDisconnected => return false,
         else => {

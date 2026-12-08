@@ -181,10 +181,10 @@ pub const Heartbeat = struct {
     wait_depth: std.atomic.Value(u32) = .init(0),
 
     // The last time we saw some non-JS activity. 0 means disarmed: the worker
-    // is somewhere no page work can be running — before its first Runner tick
-    // (e.g. still in the CDP handshake read), or idle-pumping a session with
-    // no pages (MCP/agent between commands, see Session.idleSlice) — so the
-    // checker skips it.
+    // is somewhere no page work can be running — before its first Runner or
+    // Driver tick (e.g. still in the CDP handshake read), or idle-pumping a
+    // session with no pages (MCP/agent between commands, see
+    // Session.idleSlice) — so the checker skips it.
     last_activity: std.atomic.Value(u64) = .init(0),
 
     // When the outermost wait began. Worker thread only.
