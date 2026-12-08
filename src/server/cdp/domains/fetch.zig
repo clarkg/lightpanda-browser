@@ -190,27 +190,27 @@ fn pauseAt(arena: Allocator, target: *CDP.Target, attached: *AttachedSession, st
     const resource_type = fetchResourceType(transfer.req.resource_type);
     const network_id = &id.toRequestId(transfer); // matches the Network REQ-ID
     switch (stage) {
-        .request => try target.cdp.sendEvent("Fetch.requestPaused", .{
+        .request => try attached.sendEvent("Fetch.requestPaused", .{
             .requestId = request_id,
             .frameId = frame_id,
             .request = request,
             .resourceType = resource_type,
             .networkId = network_id,
-        }, .{ .session_id = attached.id.slice() }),
+        }),
         // The stage is told by the fields present: a network failure carries
         // responseErrorReason, a response (final or redirect) its status and headers.
         .response => switch (transfer._response_pause) {
-            .failed => |failure| try target.cdp.sendEvent("Fetch.requestPaused", .{
+            .failed => |failure| try attached.sendEvent("Fetch.requestPaused", .{
                 .requestId = request_id,
                 .frameId = frame_id,
                 .request = request,
                 .resourceType = resource_type,
                 .responseErrorReason = cdpErrorReason(failure.err),
                 .networkId = network_id,
-            }, .{ .session_id = attached.id.slice() }),
+            }),
             .final, .cached, .redirect => {
                 const head = transfer.res.header orelse return error.MissingResponseHead;
-                try target.cdp.sendEvent("Fetch.requestPaused", .{
+                try attached.sendEvent("Fetch.requestPaused", .{
                     .requestId = request_id,
                     .frameId = frame_id,
                     .request = request,
@@ -219,12 +219,12 @@ fn pauseAt(arena: Allocator, target: *CDP.Target, attached: *AttachedSession, st
                     .responseStatusText = SafeString.wrap(transfer.statusText() orelse ""),
                     .responseHeaders = HeaderEntriesWriter{ .headers = transfer.responseHeaders() },
                     .networkId = network_id,
-                }, .{ .session_id = attached.id.slice() });
+                });
             },
         },
         .auth => {
             const challenge = transfer._auth_challenge orelse return error.NullAuthChallenge;
-            try target.cdp.sendEvent("Fetch.authRequired", .{
+            try attached.sendEvent("Fetch.authRequired", .{
                 .requestId = request_id,
                 .frameId = frame_id,
                 .request = request,
@@ -236,7 +236,7 @@ fn pauseAt(arena: Allocator, target: *CDP.Target, attached: *AttachedSession, st
                     .realm = challenge.realm orelse "",
                 },
                 .networkId = network_id,
-            }, .{ .session_id = attached.id.slice() });
+            });
         },
     }
 
@@ -845,7 +845,7 @@ test "cdp.Fetch: interception events belong to the enabling session" {
         .session_id = "SID-PRIMARY",
         .target_id = "TID-000000000B".*,
     });
-    const aux = try bc.attachSession(try testing.firstTarget(bc), "SID-AUX", null);
+    const aux = try bc.attachSession(try testing.firstTarget(bc), ctx.client(), "SID-AUX", null);
     const primary = bc.attached_sessions.get("SID-PRIMARY").?;
 
     try ctx.processMessage(.{
@@ -1905,7 +1905,7 @@ test "cdp.Fetch: fulfillRequest on a pause stopLoading is aborting is a no-op" {
 // A tab with two sessions: SID-A, attached first, and SID-B.
 fn twoSessions(ctx: *testing.TestContext) !*CDP.BrowserContext {
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-FS", .session_id = "SID-A", .target_id = "TID-FS-0000000".* });
-    _ = try bc.attachSession(try testing.firstTarget(bc), "SID-B", null);
+    _ = try bc.attachSession(try testing.firstTarget(bc), ctx.client(), "SID-B", null);
     return bc;
 }
 
@@ -2512,7 +2512,7 @@ test "cdp.Fetch: a detach inside the session's own Runtime.evaluate lets its syn
     var ctx = try testing.context();
     defer ctx.deinit();
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-FS", .session_id = "SID-A", .target_id = "TID-FS-0000000".*, .url = "hi.html" });
-    _ = try bc.attachSession(try testing.firstTarget(bc), "SID-B", null);
+    _ = try bc.attachSession(try testing.firstTarget(bc), ctx.client(), "SID-B", null);
     try sendOn(&ctx, 1, "SID-B", "Fetch.enable", .{ .patterns = .{.{ .urlPattern = "*/xhr" }} });
 
     // Nothing drains the inbox before the XHR's sync wait does.

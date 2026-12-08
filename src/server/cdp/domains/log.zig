@@ -27,6 +27,7 @@ const Transfer = @import("../../../network/HttpClient.zig").Transfer;
 const net_error = @import("../../net_error.zig");
 
 const Allocator = std.mem.Allocator;
+const AttachedSession = CDP.BrowserContext.AttachedSession;
 
 pub fn processMessage(cmd: *CDP.Command) !void {
     const action = std.meta.stringToEnum(enum {
@@ -67,13 +68,13 @@ const Entry = struct {
     networkRequestId: []const u8,
 };
 
-fn send(target: *CDP.Target, session_id: []const u8, transfer: *const Transfer, text: []const u8, url: []const u8) !void {
-    return target.cdp.sendEvent("Log.entryAdded", .{ .entry = Entry{
+fn send(attached: *const AttachedSession, transfer: *const Transfer, text: []const u8, url: []const u8) !void {
+    return attached.sendEvent("Log.entryAdded", .{ .entry = Entry{
         .text = .wrap(text),
         .timestamp = lp.datetime.milliTimestamp(.real),
         .url = url,
         .networkRequestId = &id.toRequestId(transfer),
-    } }, .{ .session_id = session_id });
+    } });
 }
 
 pub fn sendWarning(cmd: *CDP.Command, text: []const u8) !void {
@@ -93,7 +94,7 @@ pub fn sendWarning(cmd: *CDP.Command, text: []const u8) !void {
 // FrameConsole::ReportResourceResponseReceived does. That includes a
 // document's: the error page the server sent is what the frame shows.
 // The status text is the server's, empty when it sent none (HTTP/2).
-pub fn httpResponseHeaderDone(arena: Allocator, target: *CDP.Target, session_id: []const u8, msg: *const Notification.ResponseHeaderDone) !void {
+pub fn httpResponseHeaderDone(arena: Allocator, attached: *const AttachedSession, msg: *const Notification.ResponseHeaderDone) !void {
     const transfer = msg.transfer;
     if (transfer.req.internal) {
         return;
@@ -108,11 +109,11 @@ pub fn httpResponseHeaderDone(arena: Allocator, target: *CDP.Target, session_id:
         .{ status, transfer.statusText() orelse "" },
     );
     const url = if (transfer.res.header) |header| std.mem.span(header.url) else transfer.req.url;
-    return send(target, session_id, transfer, text, url);
+    return send(attached, transfer, text, url);
 }
 
 // A request that failed, as Chrome's FrameConsole::DidFailLoading reports it.
-pub fn httpRequestFail(arena: Allocator, target: *CDP.Target, session_id: []const u8, msg: *const Notification.RequestFail) !void {
+pub fn httpRequestFail(arena: Allocator, attached: *const AttachedSession, msg: *const Notification.RequestFail) !void {
     const transfer = msg.transfer;
     if (transfer.req.internal) {
         return;
@@ -130,7 +131,7 @@ pub fn httpRequestFail(arena: Allocator, target: *CDP.Target, session_id: []cons
         return;
     }
     const text = try std.fmt.allocPrint(arena, "Failed to load resource: {s}", .{net_error.netError(msg.err)});
-    return send(target, session_id, transfer, text, transfer.req.url);
+    return send(attached, transfer, text, transfer.req.url);
 }
 
 // Chrome logs nothing for net::ERR_ABORTED: a request stopped by the page,
@@ -350,7 +351,7 @@ test "cdp.log: entries go to the sessions that enabled the domain" {
     var ctx = try testing.context();
     defer ctx.deinit();
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-LOG", .target_id = "FID-0000000LOG".*, .session_id = "SID-LOG" });
-    _ = try bc.attachSession(try testing.firstTarget(bc), "SID-AUX", null);
+    _ = try bc.attachSession(try testing.firstTarget(bc), ctx.client(), "SID-AUX", null);
     try ctx.processMessage(.{ .id = 1, .method = "Log.enable", .sessionId = "SID-AUX" });
     try ctx.expectSentResult(null, .{ .id = 1, .session_id = "SID-AUX" });
 
@@ -368,7 +369,7 @@ test "cdp.log: a detached session gets no entries" {
     var ctx = try testing.context();
     defer ctx.deinit();
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-LOG", .target_id = "FID-0000000LOG".*, .session_id = "SID-LOG" });
-    _ = try bc.attachSession(try testing.firstTarget(bc), "SID-AUX", null);
+    _ = try bc.attachSession(try testing.firstTarget(bc), ctx.client(), "SID-AUX", null);
     try ctx.processMessage(.{ .id = 1, .method = "Log.enable", .sessionId = "SID-AUX" });
     try ctx.processMessage(.{ .id = 2, .method = "Target.detachFromTarget", .params = .{ .sessionId = "SID-AUX" } });
     try ctx.expectSentResult(null, .{ .id = 2 });
@@ -385,7 +386,7 @@ test "cdp.log: a refused override is reported to the session that sent it" {
     var ctx = try testing.context();
     defer ctx.deinit();
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-LOG", .target_id = "FID-0000000LOG".*, .session_id = "SID-LOG" });
-    _ = try bc.attachSession(try testing.firstTarget(bc), "SID-AUX", null);
+    _ = try bc.attachSession(try testing.firstTarget(bc), ctx.client(), "SID-AUX", null);
     try ctx.processMessage(.{ .id = 1, .method = "Log.enable" });
     try ctx.processMessage(.{ .id = 2, .method = "Log.enable", .sessionId = "SID-AUX" });
 

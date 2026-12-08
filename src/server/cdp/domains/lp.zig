@@ -77,10 +77,10 @@ pub fn processMessage(cmd: *CDP.Command) !void {
 }
 
 pub fn downloadData(bc: *CDP.BrowserContext, msg: *const lp.Notification.DownloadData) !void {
-    return bc.cdp.sendEvent("LP.downloadData", .{
+    return bc.sendDownloadEvent("LP.downloadData", .{
         .guid = msg.guid,
         .data = Base64Body{ .data = msg.data },
-    }, .{ .session_id = bc.downloadSessionId() });
+    });
 }
 
 fn version(cmd: *CDP.Command) !void {

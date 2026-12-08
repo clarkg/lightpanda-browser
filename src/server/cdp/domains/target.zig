@@ -245,7 +245,7 @@ fn createTarget(cmd: *CDP.Command) !void {
     var scopes = cmd.cdp.scopes();
     while (scopes.next()) |scope| {
         if (scope.scope.auto_attach == .disabled) continue;
-        try autoAttach(cmd.cdp, bc, target, scope.id, scope.scope.auto_attach == .waiting and URL.isAboutBlank(params.url));
+        try autoAttach(cmd.cdp, bc, target, scope, scope.scope.auto_attach == .waiting and URL.isAboutBlank(params.url));
     }
 
     if (URL.isAboutBlank(params.url) == false) {
@@ -291,10 +291,10 @@ fn attachToTarget(cmd: *CDP.Command) !void {
     // sessionId, where that client reads it. Events are never wrapped, so
     // an event with the wrapped session's id would be missed.
     const parent_id = if (cmd.input.session_id) |session_id|
-        cmd.cdp.resolveSessionId(session_id) orelse return error.UnknownSessionId
+        if (cmd.client.ownsSession(session_id)) session_id else return error.UnknownSessionId
     else
         null;
-    const session = try bc.attachSession(target, cmd.cdp.session_id_gen.next(), parent_id);
+    const session = try bc.attachSession(target, cmd.client, cmd.cdp.session_id_gen.next(), parent_id);
 
     try cmd.sendEvent("Target.attachedToTarget", AttachToTarget{
         .sessionId = session.id.slice(),
@@ -310,7 +310,7 @@ fn attachToBrowserTarget(cmd: *CDP.Command) !void {
     // sessions are independent from page-target sessions and can be created
     // before a browser context exists.
     const session_id: CDP.SessionId = .init(cdp.browser_session_id_gen.next());
-    try cdp.browser_sessions.append(cdp.allocator, .{ .id = session_id });
+    try cmd.client.browser_sessions.append(cdp.allocator, .{ .id = session_id });
 
     try cmd.sendEvent("Target.attachedToTarget", AttachToTarget{
         .sessionId = session_id.slice(),
@@ -332,7 +332,7 @@ fn closeTarget(cmd: *CDP.Command) !void {
         targetId: []const u8,
     })) orelse return error.InvalidParams;
 
-    if (cmd.cdp.startup_target == .attached and std.mem.eql(u8, params.targetId, startup_target_id)) {
+    if (cmd.client.startup_target == .attached and std.mem.eql(u8, params.targetId, startup_target_id)) {
         return closeStartupTarget(cmd, .{ .success = true });
     }
 
@@ -350,11 +350,11 @@ const startup_target_id = "TID-STARTUP";
 /// a real target (see Target.close). Target.closeTarget and Page.close on
 /// the STARTUP session, each answered with its own `result`.
 pub fn closeStartupTarget(cmd: *CDP.Command, result: anytype) !void {
-    const cdp = cmd.cdp;
-    if (cdp.startup_target != .attached) {
+    const client = cmd.client;
+    if (client.startup_target != .attached) {
         return error.TargetNotLoaded;
     }
-    cdp.startup_target = .closed;
+    client.startup_target = .closed;
 
     try cmd.sendResult(result, .{});
     try cmd.sendEvent("Target.detachedFromTarget", .{
@@ -362,7 +362,7 @@ pub fn closeStartupTarget(cmd: *CDP.Command, result: anytype) !void {
         .sessionId = "STARTUP",
     }, .{});
     // The placeholder is the root's (see setAutoAttach).
-    if (cdp.root_scope.discover) {
+    if (client.root_scope.discover) {
         try cmd.sendEvent("Target.targetDestroyed", .{ .targetId = startup_target_id }, .{});
     }
 }
@@ -397,14 +397,15 @@ fn sendMessageToTarget(cmd: *CDP.Command) !void {
         sessionId: []const u8,
     })) orelse return error.InvalidParams;
 
-    // As in Chrome. With no browser context, no session exists.
+    // As in Chrome. With no browser context, no session exists. Another
+    // client's session is unknown too.
     const bc = cmd.browser_context orelse return cmd.sendError(-32602, "No session with given id", .{});
-    if (bc.attached_sessions.contains(params.sessionId) == false) {
+    if (bc.findSession(cmd.client, params.sessionId) == null) {
         return cmd.sendError(-32602, "No session with given id", .{});
     }
 
     var aw = std.Io.Writer.Allocating.init(cmd.arena);
-    cmd.cdp.dispatch(cmd.arena, .{ .capture = &aw.writer }, params.message, params.sessionId) catch |err| {
+    cmd.cdp.dispatch(cmd.arena, cmd.client, .{ .capture = &aw.writer }, params.message, params.sessionId) catch |err| {
         log.debug(.cdp, "internal dispatch error", .{ .err = err, .id = cmd.input.id, .message = params.message });
         return err;
     };
@@ -425,8 +426,8 @@ fn detachFromTarget(cmd: *CDP.Command) !void {
     if (params.sessionId) |session_id| {
         // As Chrome's first tab, which the placeholder stands for: its next
         // setAutoAttach attaches it again.
-        if (cmd.cdp.startup_target == .attached and std.mem.eql(u8, session_id, "STARTUP")) {
-            cmd.cdp.startup_target = .none;
+        if (cmd.client.startup_target == .attached and std.mem.eql(u8, session_id, "STARTUP")) {
+            cmd.client.startup_target = .none;
             try cmd.sendEvent("Target.detachedFromTarget", .{
                 .targetId = startup_target_id,
                 .sessionId = "STARTUP",
@@ -435,10 +436,10 @@ fn detachFromTarget(cmd: *CDP.Command) !void {
         }
         // A browser session's detach ends its scope. The other browser
         // sessions and the root keep theirs.
-        if (cmd.cdp.findBrowserSession(session_id)) |i| {
-            const scope_id = cmd.cdp.browser_sessions.orderedRemove(i).id;
+        if (cmd.client.findBrowserSession(session_id)) |i| {
+            const scope_id = cmd.client.browser_sessions.orderedRemove(i).id;
             if (cmd.browser_context) |bc| {
-                bc.endScope(scope_id.slice());
+                bc.endScope(cmd.client, scope_id.slice());
             }
             try cmd.sendEvent("Target.detachedFromTarget", .{
                 .sessionId = scope_id.slice(),
@@ -451,7 +452,8 @@ fn detachFromTarget(cmd: *CDP.Command) !void {
         return cmd.sendResult(null, .{});
     };
 
-    // Without a sessionId, detach the target's oldest session (if any).
+    // Without a sessionId, detach the client's oldest session on the target
+    // (if any).
     // Without a targetId either, the target is the command's: the one of
     // the session it was sent through, else the first one.
     const requested_session_id: ?[]const u8 = blk: {
@@ -464,12 +466,12 @@ fn detachFromTarget(cmd: *CDP.Command) !void {
             try resolveTarget(bc, target_id)
         else
             cmd.target() catch break :blk null;
-        const oldest = bc.defaultSession(target) orelse break :blk null;
+        const oldest = bc.defaultSession(target, cmd.client) orelse break :blk null;
         break :blk oldest.id.slice();
     };
 
     if (requested_session_id) |requested| {
-        const session = bc.attached_sessions.get(requested) orelse {
+        const session = bc.findSession(cmd.client, requested) orelse {
             return cmd.sendError(-32602, "No session with given id", .{});
         };
         try cmd.sendEvent("Target.detachedFromTarget", .{
@@ -553,7 +555,7 @@ fn setAutoAttach(cmd: *CDP.Command) !void {
 
     if (cmd.browser_context) |bc| {
         if (scope.scope.auto_attach == .disabled) {
-            try bc.stopAutoAttach(scope.id);
+            try bc.stopAutoAttach(scope.client, scope.id);
             return cmd.sendResult(null, .{});
         }
         // As in Chrome, each existing page this scope has no automatic
@@ -564,8 +566,8 @@ fn setAutoAttach(cmd: *CDP.Command) !void {
                 // the target_id == the frame_id of the "root" frame
                 target.target_id = id.toFrameId(frame._frame_id);
             }
-            if (bc.autoAttachedSession(target, scope.id) != null) continue;
-            try autoAttach(cmd.cdp, bc, target, scope.id, false);
+            if (bc.autoAttachedSession(target, scope.client, scope.id) != null) continue;
+            try autoAttach(cmd.cdp, bc, target, scope, false);
         }
         return cmd.sendResult(null, .{});
     }
@@ -587,8 +589,8 @@ fn setAutoAttach(cmd: *CDP.Command) !void {
     // navigating it would land on the page-less STARTUP session.
     //
     // Once the client closed the placeholder, it stays closed.
-    if (scope.id == null and scope.scope.auto_attach != .disabled and filterIncludesPage(params.filter) and cmd.cdp.startup_target != .closed) {
-        cmd.cdp.startup_target = .attached;
+    if (scope.id == null and scope.scope.auto_attach != .disabled and filterIncludesPage(params.filter) and cmd.client.startup_target != .closed) {
+        cmd.client.startup_target = .attached;
         try cmd.sendEvent("Target.attachedToTarget", AttachToTarget{
             .sessionId = "STARTUP",
             .targetInfo = TargetInfo{
@@ -605,29 +607,29 @@ fn setAutoAttach(cmd: *CDP.Command) !void {
 }
 
 // The scope a Target.setAutoAttach or setDiscoverTargets applies to: the
-// root's with no session, else the browser session's. Null for a page
-// session.
+// client's root with no session, else the browser session's. Null for a
+// page session.
 fn commandScope(cmd: *const CDP.Command) ?CDP.ScopeRef {
-    const cdp = cmd.cdp;
-    const session_id = cmd.routing_session_id orelse return .{ .id = null, .scope = &cdp.root_scope };
-    const browser_session = &cdp.browser_sessions.items[cdp.findBrowserSession(session_id) orelse return null];
-    return .{ .id = browser_session.id.slice(), .scope = &browser_session.scope };
+    const client = cmd.client;
+    const session_id = cmd.routing_session_id orelse return .{ .client = client, .id = null, .scope = &client.root_scope };
+    const browser_session = &client.browser_sessions.items[client.findBrowserSession(session_id) orelse return null];
+    return .{ .client = client, .id = browser_session.id.slice(), .scope = &browser_session.scope };
 }
 
-// Attaches `target` with a session of `scope_id`'s own, and reports it on
-// that scope. With `wait`, the page's first navigation waits until that
-// session resumes it.
-fn autoAttach(cdp: *CDP, bc: *CDP.BrowserContext, target: *CDP.Target, scope_id: ?[]const u8, wait: bool) !void {
-    const attached = try bc.attachSession(target, cdp.session_id_gen.next(), scope_id);
+// Attaches `target` with a session of `scope`'s own, and reports it on that
+// scope. With `wait`, the page's first navigation waits until that session
+// resumes it.
+fn autoAttach(cdp: *CDP, bc: *CDP.BrowserContext, target: *CDP.Target, scope: CDP.ScopeRef, wait: bool) !void {
+    const attached = try bc.attachSession(target, scope.client, cdp.session_id_gen.next(), scope.id);
     attached.auto_attached = true;
     if (wait) {
         try target.addDebuggerWait(attached);
     }
-    try cdp.sendEvent("Target.attachedToTarget", AttachToTarget{
+    try scope.client.sendEvent("Target.attachedToTarget", AttachToTarget{
         .sessionId = attached.id.slice(),
         .targetInfo = targetInfo(target).?,
         .waitingForDebugger = wait,
-    }, .{ .session_id = scope_id });
+    }, .{ .session_id = scope.id });
 }
 
 const AttachToTarget = struct {
@@ -1250,7 +1252,7 @@ test "cdp.target: detachFromTarget" {
     try ctx.processMessage(.{ .id = 12, .method = "Target.detachFromTarget", .params = .{ .sessionId = session_id } });
 
     try ctx.expectSentEvent("Target.detachedFromTarget", .{ .sessionId = session_id }, .{});
-    try testing.expectEqual(null, target.bc.defaultSession(target));
+    try testing.expectEqual(null, target.bc.defaultSession(target, ctx.client()));
     try ctx.expectSentResult(null, .{ .id = 12 });
 
     try ctx.processMessage(.{ .id = 13, .method = "Target.attachToTarget", .params = .{ .targetId = target.target_id.? } });
@@ -1276,7 +1278,7 @@ test "cdp.target: detachFromTarget auxiliary session" {
     try ctx.processMessage(.{ .id = 11, .method = "Target.detachFromTarget", .params = .{ .sessionId = session_id } });
     try ctx.expectSentEvent("Target.detachedFromTarget", .{ .sessionId = session_id }, .{});
     try testing.expectEqual(1, bc.attached_sessions.count());
-    try testing.expect(target.bc.defaultSession(target) != null);
+    try testing.expect(target.bc.defaultSession(target, ctx.client()) != null);
     try ctx.expectSentResult(null, .{ .id = 11 });
 }
 
@@ -1291,7 +1293,7 @@ test "cdp.target: detachFromTarget releases the auxiliary session's inspector se
         .session_id = "SID-PRIMARY",
         .target_id = "TID-000000000B".*,
     });
-    _ = try bc.attachSession(try testing.firstTarget(bc), "SID-AUX", null);
+    _ = try bc.attachSession(try testing.firstTarget(bc), ctx.client(), "SID-AUX", null);
 
     try ctx.processMessage(.{ .id = 10, .method = "Runtime.evaluate", .sessionId = "SID-AUX", .params = .{ .expression = "1 + 1", .returnByValue = true } });
     try ctx.expectSentResult(.{ .result = .{ .type = "number", .value = 2 } }, .{ .id = 10, .session_id = "SID-AUX" });
@@ -1319,7 +1321,7 @@ test "cdp.target: detachFromTarget drops the auxiliary session's pending respons
         .session_id = "SID-PRIMARY",
         .target_id = "TID-000000000B".*,
     });
-    _ = try bc.attachSession(try testing.firstTarget(bc), "SID-AUX", null);
+    _ = try bc.attachSession(try testing.firstTarget(bc), ctx.client(), "SID-AUX", null);
 
     try ctx.processMessage(.{ .id = 10, .method = "Runtime.enable", .sessionId = "SID-AUX" });
     try ctx.expectSentResult(null, .{ .id = 10, .session_id = "SID-AUX" });
@@ -1394,7 +1396,7 @@ test "cdp.target: detachFromTarget without params detaches the target of its ses
 
     try ctx.processMessage(.{ .id = 2, .method = "Target.detachFromTarget", .sessionId = b_session_id });
     try ctx.expectSentEvent("Target.detachedFromTarget", .{ .sessionId = b_session_id }, .{});
-    try testing.expectEqual(null, b.bc.defaultSession(b));
+    try testing.expectEqual(null, b.bc.defaultSession(b, ctx.client()));
     try testing.expectEqual(a_session_id, testing.defaultSessionId(a));
 }
 
@@ -1410,7 +1412,7 @@ test "cdp.target: setAutoAttach false sends detachedFromTarget" {
     try ctx.processMessage(.{ .id = 12, .method = "Target.setAutoAttach", .params = .{ .autoAttach = false, .waitForDebuggerOnStart = false } });
 
     try ctx.expectSentEvent("Target.detachedFromTarget", .{ .sessionId = session_id }, .{});
-    try testing.expectEqual(null, target.bc.defaultSession(target));
+    try testing.expectEqual(null, target.bc.defaultSession(target, ctx.client()));
     try ctx.expectSentResult(null, .{ .id = 12 });
 }
 
@@ -2419,11 +2421,11 @@ test "cdp.target: setAutoAttach on a page session doesn't attach new pages" {
 
     try ctx.processMessage(.{ .id = 3, .method = "Target.setAutoAttach", .sessionId = first_session_id, .params = .{ .autoAttach = true, .waitForDebuggerOnStart = false, .flatten = true } });
     try ctx.expectSentResult(null, .{ .id = 3, .session_id = first_session_id });
-    try testing.expectEqual(.disabled, ctx.cdp().root_scope.auto_attach);
+    try testing.expectEqual(.disabled, ctx.client().root_scope.auto_attach);
 
     try ctx.processMessage(.{ .id = 4, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
     const second = bc.targets.items[1];
-    try testing.expectEqual(null, second.bc.defaultSession(second));
+    try testing.expectEqual(null, second.bc.defaultSession(second, ctx.client()));
 
     try ctx.processMessage(.{ .id = 5, .method = "Target.attachToTarget", .params = .{ .targetId = &second.target_id.? } });
     try ctx.expectSentResult(.{ .sessionId = testing.defaultSessionId(second) }, .{ .id = 5 });

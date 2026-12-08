@@ -436,7 +436,7 @@ test "link: nested serialization preserves complete frames and recovers from err
 
     var ctx = try @import("cdp/testing.zig").context();
     defer ctx.deinit();
-    const link = &ctx.cdp().link;
+    const link = ctx.client().link;
 
     try link.sendJSON(Nested{ .link = link, .fail = false }, .{});
     try ctx.expectSent(.{ .nested = repeat("x", 64) }, .{ .index = 0 });

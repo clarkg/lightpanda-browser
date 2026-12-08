@@ -1466,7 +1466,7 @@ pub const Worker = struct {
                 defer allocator.destroy(cdp);
                 try cdp.init(server.app, socket, &self.inbox);
                 defer cdp.deinit();
-                self.run(.init(.{ .cdp = cdp }, &self.inbox), &cdp.link);
+                self.run(.init(.{ .cdp = cdp }, &self.inbox), cdp.connection().link);
             },
             .bidi => {
                 const bidi = allocator.create(BiDi) catch |err| {

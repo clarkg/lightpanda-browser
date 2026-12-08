@@ -90,7 +90,7 @@ pub fn wakeup(self: *const Driver) void {
 // Worker thread. Note that (for bidi at least) the link can come and go
 fn link(self: *const Driver) ?*Link {
     return switch (self.impl) {
-        .cdp => |cdp| &cdp.link,
+        .cdp => |cdp| cdp.connection().link,
         .bidi => |bidi| bidi.link,
     };
 }

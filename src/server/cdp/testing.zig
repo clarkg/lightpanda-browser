@@ -19,6 +19,7 @@
 const std = @import("std");
 
 const CDP = @import("CDP.zig");
+const Link = @import("../Link.zig");
 const Inbox = @import("../../Inbox.zig");
 const Driver = @import("../Driver.zig");
 const json_input = @import("../json_input.zig");
@@ -54,6 +55,11 @@ pub const TestContext = struct {
     socket: posix.socket_t,
     received: std.ArrayList(json.Value) = .empty,
     received_raw: std.ArrayList([]const u8) = .empty,
+    // A context from addClient: the one whose browser it joined, and its client.
+    host: ?*TestContext = null,
+    client_: ?*CDP.Client = null,
+    // The contexts that joined this one's browser.
+    joined: std.ArrayList(*TestContext) = .empty,
 
     pub fn deinit(self: *TestContext) void {
         if (self.cdp_initialized) {
@@ -61,12 +67,42 @@ pub const TestContext = struct {
             self.cdp_.deinit();
         }
         self.inbox.deinit();
+        // The browser closed their other ends with their links.
+        for (self.joined.items) |other| {
+            _ = std.c.close(other.socket);
+        }
         _ = std.c.close(self.socket);
         _ = std.c.close(self.cdp_socket);
         base.reset();
     }
 
+    // Another client of this context's browser, with its socket pair. The
+    // returned context sends and expects as that client, and goes away with
+    // this one. Test only: a browser has one WebSocket until browsers can be
+    // shared.
+    pub fn addClient(self: *TestContext) !*TestContext {
+        const other = try base.arena_allocator.create(TestContext);
+        other.* = try context();
+        other.host = self;
+        try self.joined.append(base.arena_allocator, other);
+        // takes other.cdp_socket
+        const link = try Link.create(base.test_app, other.cdp_socket, .cdp, &self.inbox);
+        other.client_ = self.cdp().addClient(link) catch |err| {
+            link.destroy();
+            return err;
+        };
+        return other;
+    }
+
+    // The client this context sends as.
+    pub fn client(self: *TestContext) *CDP.Client {
+        return self.client_ orelse self.cdp().connection();
+    }
+
     pub fn cdp(self: *TestContext) *CDP {
+        if (self.host) |host| {
+            return host.cdp();
+        }
         if (!self.cdp_initialized) {
             self.cdp_.init(base.test_app, self.cdp_socket, &self.inbox) catch |err| @panic(@errorName(err));
             self.cdp_initialized = true;
@@ -104,9 +140,9 @@ pub const TestContext = struct {
         }
 
         if (opts.session_id) |sid| {
-            _ = try bc.attachSession(target, sid, null);
+            _ = try bc.attachSession(target, self.client(), sid, null);
         } else if (opts.url != null) {
-            _ = try bc.attachSession(target, "SID-X", null);
+            _ = try bc.attachSession(target, self.client(), "SID-X", null);
         }
 
         if (opts.url) |url| {
@@ -134,7 +170,7 @@ pub const TestContext = struct {
             // get a compile error, so no big deal.
             break :blk msg;
         };
-        return self.cdp().processMessage(json_message);
+        return self.cdp().processMessage(self.client(), json_message);
     }
 
     // Pushes `msg` on the inbox like the Network thread does. It's dispatched
@@ -280,7 +316,7 @@ pub const TestContext = struct {
 
     /// Advances the page so asynchronous events get a chance to be sent.
     fn tick(self: *TestContext) !void {
-        if (self.cdp_.browser_context) |*bc| {
+        if (self.cdp().browser_context) |*bc| {
             if (bc.session.hasPage()) {
                 var runner = bc.session.runner(.{});
                 switch (try runner.tickForFrame((try firstTarget(bc)).frame_id.?, 20, .{ .until = .done })) {
@@ -385,9 +421,10 @@ pub fn firstTarget(bc: *const CDP.BrowserContext) !*CDP.Target {
     return if (bc.targets.items.len > 0) bc.targets.items[0] else error.TargetNotLoaded;
 }
 
-// The id of the oldest session on `target`, which commands with no session use.
+// The id of the connection's oldest session on `target`, which its commands
+// with no session use.
 pub fn defaultSessionId(target: *const CDP.Target) []const u8 {
-    return target.bc.defaultSession(target).?.id.slice();
+    return target.bc.defaultSession(target, target.cdp.connection()).?.id.slice();
 }
 
 pub fn waitForPage(bc: *CDP.BrowserContext) !void {

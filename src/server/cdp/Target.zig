@@ -231,7 +231,6 @@ fn deinitIsolatedWorlds(self: *Target) void {
 // to it.
 pub fn close(self: *Target) !void {
     if (self.mainFrame()) |frame| frame.cancelQueuedNavigation();
-    const cdp = self.cdp;
     const bc = self.bc;
     defer {
         if (self.pageHandle()) |handle| {
@@ -247,17 +246,17 @@ pub fn close(self: *Target) !void {
             if (session.target != self) {
                 continue;
             }
-            try cdp.sendEvent("Inspector.detached", .{
+            try session.sendEvent("Inspector.detached", .{
                 .reason = "Render process gone.",
-            }, .{ .session_id = session.id.slice() });
-            try cdp.sendEvent("Target.detachedFromTarget", .{
+            });
+            try session.client.sendEvent("Target.detachedFromTarget", .{
                 .targetId = &target_id,
                 .sessionId = session.id.slice(),
                 .reason = "Render process gone.",
             }, .{ .session_id = session.parentId() });
         }
     }
-    try cdp.sendDiscoveryEvent("Target.targetDestroyed", .{ .targetId = &target_id });
+    try self.cdp.sendDiscoveryEvent("Target.targetDestroyed", .{ .targetId = &target_id });
 }
 
 pub fn pageHandle(self: *const Target) ?Session.PageHandle {
@@ -491,7 +490,7 @@ pub fn enabled(self: *const Target, domain: AttachedSession.Domain) bool {
 pub fn emit(self: *Target, domain: AttachedSession.Domain, method: []const u8, params: anytype) !void {
     var it = self.sessionsWith(domain);
     while (it.next()) |attached| {
-        try self.cdp.sendEvent(method, params, .{ .session_id = attached.id.slice() });
+        try attached.sendEvent(method, params);
     }
 }
 
@@ -627,7 +626,7 @@ fn onLogResponseHeaderDone(ctx: *anyopaque, msg: *const Notification.ResponseHea
     if (attached.state == .detached or !self.ownsTransfer(msg.transfer)) return;
     const arena = self.bc.acquireNotificationArena();
     defer self.bc.releaseNotificationArena();
-    return @import("domains/log.zig").httpResponseHeaderDone(arena, self, attached.id.slice(), msg);
+    return @import("domains/log.zig").httpResponseHeaderDone(arena, attached, msg);
 }
 
 fn onLogRequestFail(ctx: *anyopaque, msg: *const Notification.RequestFail) !void {
@@ -636,7 +635,7 @@ fn onLogRequestFail(ctx: *anyopaque, msg: *const Notification.RequestFail) !void
     if (attached.state == .detached or !self.ownsTransfer(msg.transfer)) return;
     const arena = self.bc.acquireNotificationArena();
     defer self.bc.releaseNotificationArena();
-    return @import("domains/log.zig").httpRequestFail(arena, self, attached.id.slice(), msg);
+    return @import("domains/log.zig").httpRequestFail(arena, attached, msg);
 }
 
 // V8 keeps each session's Runtime.enable. The console calls and uncaught
@@ -680,19 +679,21 @@ pub fn webmcpDisable(self: *Target, attached: *AttachedSession) void {
 
 pub const DebuggerWait = struct {
     session_id: CDP.SessionId,
-    // The scope that auto-attached the session: a browser session's id, or
-    // null for the root.
+    client: CDP.Client.Id,
+    // The client's scope that auto-attached the session: a browser
+    // session's id, or null for the client's root.
     scope_id: ?CDP.SessionId,
 
     pub const Match = union(enum) {
         session: []const u8,
-        scope: ?[]const u8,
+        scope: struct { client: CDP.Client.Id, id: ?[]const u8 },
     };
 
     fn matches(self: *const DebuggerWait, match: Match) bool {
         return switch (match) {
             .session => |id| std.mem.eql(u8, self.session_id.slice(), id),
-            .scope => |id| CDP.optionalEql(if (self.scope_id) |*scope_id| scope_id.slice() else null, id),
+            .scope => |scope| self.client == scope.client and
+                CDP.optionalEql(if (self.scope_id) |*scope_id| scope_id.slice() else null, scope.id),
         };
     }
 };
@@ -700,7 +701,11 @@ pub const DebuggerWait = struct {
 // `attached` reported waitingForDebugger: true. The page's first navigation
 // waits until it resumes.
 pub fn addDebuggerWait(self: *Target, attached: *const AttachedSession) !void {
-    try self.debugger_waits.append(self.cdp.allocator, .{ .session_id = attached.id, .scope_id = attached.parent_id });
+    try self.debugger_waits.append(self.cdp.allocator, .{
+        .session_id = attached.id,
+        .client = attached.client.id,
+        .scope_id = attached.parent_id,
+    });
     if (self.mainPage()) |page| page.startup = .waiting_for_debugger;
 }
 
@@ -719,12 +724,13 @@ pub fn releaseDebuggerWaits(self: *Target, match: DebuggerWait.Match) void {
     }
 }
 
-/// The inspector session of `session_id`, else of the target's oldest session.
-pub fn inspectorSession(self: *const Target, session_id: ?[]const u8) !*js.Inspector.Session {
-    const attached = if (session_id) |id|
-        self.bc.attached_sessions.get(id) orelse return error.SessionNotAttached
+/// The inspector session `cmd` was sent through, else its client's oldest
+/// on this target.
+pub fn inspectorSession(self: *const Target, cmd: *const CDP.Command) !*js.Inspector.Session {
+    const attached = if (cmd.routing_session_id) |id|
+        self.bc.findSession(cmd.client, id) orelse return error.SessionNotAttached
     else
-        self.bc.defaultSession(self) orelse return error.SessionNotAttached;
+        self.bc.defaultSession(self, cmd.client) orelse return error.SessionNotAttached;
     if (attached.target != self) {
         return error.SessionNotAttached;
     }
@@ -733,7 +739,7 @@ pub fn inspectorSession(self: *const Target, session_id: ?[]const u8) !*js.Inspe
 
 /// Forwards `cmd`'s raw JSON to the inspector session of the session it was sent through.
 pub fn callInspector(self: *Target, cmd: *const CDP.Command) !void {
-    const inspector_session = try self.inspectorSession(cmd.routing_session_id);
+    const inspector_session = try self.inspectorSession(cmd);
     inspector_session.send(cmd.input.json);
     self.session.browser.env.runMicrotasks();
 }

@@ -96,7 +96,7 @@ test "cdp.Console: messages go to each session that enabled Console" {
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-CON", .url = "hi.html", .target_id = "FID-0000000CON".*, .session_id = "SID-PRIMARY" });
     const target = try testing.firstTarget(bc);
-    _ = try bc.attachSession(target, "SID-AUX", null);
+    _ = try bc.attachSession(target, ctx.client(), "SID-AUX", null);
 
     const frame = target.mainFrame() orelse unreachable;
     var ls: js.Local.Scope = undefined;
@@ -132,7 +132,7 @@ test "cdp.Console: a session that never enabled Console gets no messages" {
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-CON", .url = "hi.html", .target_id = "FID-0000000CON".*, .session_id = "SID-PRIMARY" });
     const target = try testing.firstTarget(bc);
-    _ = try bc.attachSession(target, "SID-AUX", null);
+    _ = try bc.attachSession(target, ctx.client(), "SID-AUX", null);
 
     try ctx.processMessage(.{ .id = 1, .method = "Console.enable", .sessionId = "SID-AUX" });
     try ctx.processMessage(.{ .id = 2, .method = "Target.detachFromTarget", .params = .{ .sessionId = "SID-AUX" } });

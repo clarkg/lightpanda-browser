@@ -127,9 +127,9 @@ fn setDownloadBehavior(cmd: *CDP.Command) !void {
     session.download_events_enabled = events_enabled;
     // Like Chrome, download events go to the session that asked for them, and
     // stay sessionless when asked at the browser level (as Playwright does).
-    bc.download_session_id = blk: {
-        const sid = cmd.input.session_id orelse break :blk null;
-        break :blk .init(cmd.cdp.resolveSessionId(sid) orelse break :blk null);
+    bc.download_owner = .{
+        .client = cmd.client.id,
+        .session = if (cmd.input.session_id) |sid| .init(sid) else null,
     };
 
     if (session.download_events_enabled) {
@@ -146,7 +146,7 @@ fn setDownloadBehavior(cmd: *CDP.Command) !void {
 // The opt-in is Browser.setDownloadBehavior, so we emit Browser.* events only
 // (not the deprecated Page.downloadWillBegin / Page.downloadProgress). See #2701.
 pub fn downloadWillBegin(bc: *CDP.BrowserContext, event: *const Notification.DownloadWillBegin) !void {
-    return bc.cdp.sendEvent("Browser.downloadWillBegin", .{
+    return bc.sendDownloadEvent("Browser.downloadWillBegin", .{
         .frameId = &id.toFrameId(event.frame_id),
         .guid = event.guid,
         .url = event.url,
@@ -154,13 +154,13 @@ pub fn downloadWillBegin(bc: *CDP.BrowserContext, event: *const Notification.Dow
         // Not in Chrome's event; clients can't otherwise get the type of a
         // download, e.g. one streamed as LP.downloadData (issue #3861).
         .contentType = event.content_type,
-    }, .{ .session_id = bc.downloadSessionId() });
+    });
 }
 
 // https://chromedevtools.github.io/devtools-protocol/tot/Browser/#event-downloadProgress
 // Dispatched by Frame as a download is written to disk (see issue #2701).
 pub fn downloadProgress(bc: *CDP.BrowserContext, msg: *const Notification.DownloadProgress) !void {
-    return bc.cdp.sendEvent("Browser.downloadProgress", .{
+    return bc.sendDownloadEvent("Browser.downloadProgress", .{
         .guid = msg.guid,
         .totalBytes = msg.total_bytes,
         .receivedBytes = msg.received_bytes,
@@ -169,7 +169,7 @@ pub fn downloadProgress(bc: *CDP.BrowserContext, msg: *const Notification.Downlo
             .completed => "completed",
             .canceled => "canceled",
         },
-    }, .{ .session_id = bc.downloadSessionId() });
+    });
 }
 
 fn getWindowForTarget(cmd: *CDP.Command) !void {
@@ -824,7 +824,7 @@ test "cdp.browser: detaching the download session resets the download behavior" 
         .params = .{ .sessionId = "SID-DL" },
     });
     try ctx.expectSentResult(null, .{ .id = 52 });
-    try testing.expect(bc.download_session_id == null);
+    try testing.expect(bc.download_owner == null);
     try testing.expectEqual(.deny, bc.session.download_behavior);
     try testing.expectEqual(false, bc.session.download_events_enabled);
 }
@@ -891,7 +891,7 @@ test "cdp.browser: reaping a detached session keeps the download behavior a new 
 
     // Before the reap frees the old session, a new one takes its id and the
     // download behavior.
-    _ = try bc.attachSession(try testing.firstTarget(bc), "SID-DL", null);
+    _ = try bc.attachSession(try testing.firstTarget(bc), ctx.client(), "SID-DL", null);
     try ctx.processMessage(.{
         .id = 63,
         .method = "Browser.setDownloadBehavior",

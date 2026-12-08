@@ -560,7 +560,7 @@ test "cdp.WebMCP: events go to each session that enabled WebMCP" {
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-M", .session_id = "SID-PRIMARY", .target_id = "TID-000000000M".*, .url = "cdp/webmcp_fixture.html" });
     const target = try testing.firstTarget(bc);
-    _ = try bc.attachSession(target, "SID-AUX", null);
+    _ = try bc.attachSession(target, ctx.client(), "SID-AUX", null);
     const frame_id = id.toFrameId(target.mainFrame().?._frame_id);
 
     // The second session enables WebMCP: only it gets the replay of `greet`.
@@ -603,7 +603,7 @@ test "cdp.WebMCP: invoking needs WebMCP on the calling session" {
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-M", .session_id = "SID-PRIMARY", .target_id = "TID-000000000M".*, .url = "cdp/webmcp_fixture.html" });
     const target = try testing.firstTarget(bc);
-    _ = try bc.attachSession(target, "SID-AUX", null);
+    _ = try bc.attachSession(target, ctx.client(), "SID-AUX", null);
     const frame_id = id.toFrameId(target.mainFrame().?._frame_id);
 
     try ctx.processMessage(.{ .id = 1, .method = "WebMCP.enable", .sessionId = "SID-AUX" });

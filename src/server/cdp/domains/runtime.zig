@@ -59,7 +59,7 @@ pub fn processMessage(cmd: *CDP.Command) !void {
         .runIfWaitingForDebugger => {
             if (cmd.routing_session_id) |session_id| {
                 if (cmd.browser_context) |bc| {
-                    if (bc.attached_sessions.get(session_id)) |attached| {
+                    if (bc.findSession(cmd.client, session_id)) |attached| {
                         attached.target.releaseDebuggerWaits(.{ .session = attached.id.slice() });
                     }
                 }
@@ -190,12 +190,12 @@ pub fn consoleMessage(arena: Allocator, target: *CDP.Target, event: *const Notif
         for (event.values, args) |value, *arg| {
             arg.* = try .init(arena, &attached.inspector_session, local, value);
         }
-        try target.cdp.sendEvent("Runtime.consoleAPICalled", ConsoleMessage{
+        try attached.sendEvent("Runtime.consoleAPICalled", ConsoleMessage{
             .type = @tagName(event.type),
             .timestamp = event.timestamp,
             .executionContextId = context_id,
             .args = args,
-        }, .{ .session_id = attached.id.slice() });
+        });
     }
 }
 
@@ -239,7 +239,7 @@ pub fn exceptionThrown(arena: Allocator, target: *CDP.Target, event: *const Noti
 
     var it = target.sessionsWith(.runtime);
     while (it.next()) |attached| {
-        try target.cdp.sendEvent("Runtime.exceptionThrown", .{
+        try attached.sendEvent("Runtime.exceptionThrown", .{
             .timestamp = event.timestamp,
             .exceptionDetails = ExceptionDetails{
                 .exceptionId = exception_id,
@@ -253,7 +253,7 @@ pub fn exceptionThrown(arena: Allocator, target: *CDP.Target, event: *const Noti
                 .exception = try .init(arena, &attached.inspector_session, local, value),
                 .executionContextId = context_id,
             },
-        }, .{ .session_id = attached.id.slice() });
+        });
     }
 }
 
@@ -282,7 +282,7 @@ test "cdp.runtime: inspector responses go to the session that sent the command" 
     defer ctx.deinit();
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-RT2", .url = "hi.html", .target_id = "FID-0000000RT2".*, .session_id = "SID-PRIMARY" });
-    _ = try bc.attachSession(try testing.firstTarget(bc), "SID-AUX", null);
+    _ = try bc.attachSession(try testing.firstTarget(bc), ctx.client(), "SID-AUX", null);
 
     try ctx.processMessage(.{ .id = 60, .method = "Runtime.evaluate", .sessionId = "SID-AUX", .params = .{ .expression = "1 + 1", .returnByValue = true } });
     try ctx.expectSentResult(.{ .result = .{ .type = "number", .value = 2, .description = "2" } }, .{ .id = 60, .session_id = "SID-AUX" });
@@ -329,7 +329,7 @@ test "cdp.runtime: inspector events go to the session that enabled them" {
     defer ctx.deinit();
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-RT3", .url = "hi.html", .target_id = "FID-0000000RT3".*, .session_id = "SID-PRIMARY" });
-    _ = try bc.attachSession(try testing.firstTarget(bc), "SID-AUX", null);
+    _ = try bc.attachSession(try testing.firstTarget(bc), ctx.client(), "SID-AUX", null);
 
     try ctx.processMessage(.{ .id = 70, .method = "Runtime.enable", .sessionId = "SID-AUX" });
     try ctx.expectSentResult(null, .{ .id = 70, .session_id = "SID-AUX" });
@@ -356,7 +356,7 @@ test "cdp.runtime: console and exception events go to each session that enabled 
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-RTS", .url = "hi.html", .target_id = "FID-0000000RTS".*, .session_id = "SID-PRIMARY" });
     const target = try testing.firstTarget(bc);
-    _ = try bc.attachSession(target, "SID-AUX", null);
+    _ = try bc.attachSession(target, ctx.client(), "SID-AUX", null);
 
     const frame = target.mainFrame() orelse unreachable;
     var ls: js.Local.Scope = undefined;
@@ -413,7 +413,7 @@ test "cdp.runtime: a session that never enabled Runtime gets no console or excep
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-RTN", .url = "hi.html", .target_id = "FID-0000000RTN".*, .session_id = "SID-PRIMARY" });
     const target = try testing.firstTarget(bc);
-    _ = try bc.attachSession(target, "SID-AUX", null);
+    _ = try bc.attachSession(target, ctx.client(), "SID-AUX", null);
 
     try ctx.processMessage(.{ .id = 1, .method = "Runtime.enable", .sessionId = "SID-AUX" });
     try ctx.processMessage(.{ .id = 2, .method = "Target.detachFromTarget", .params = .{ .sessionId = "SID-AUX" } });
@@ -437,7 +437,7 @@ test "cdp.runtime: executionContextsCleared goes to each session that enabled Ru
     const bc = &ctx.cdp().browser_context.?;
     const target = try testing.firstTarget(bc);
     const primary = try testing.arena_allocator.dupe(u8, testing.defaultSessionId(target));
-    _ = try bc.attachSession(target, "SID-AUX", null);
+    _ = try bc.attachSession(target, ctx.client(), "SID-AUX", null);
 
     // Only the second session enables Runtime. The first navigation of a
     // pristine about:blank keeps its contexts, so V8 resets nothing and the
@@ -862,7 +862,7 @@ test "cdp.runtime: console notifications run no page JS" {
     const probed = try ls.local.exec("globalThis.probed", null);
     try testing.expectEqual(0, try probed.toF64());
     try testing.expectEqual(0, ctx.cdp().notification_depth);
-    try testing.expectEqual(0, ctx.cdp().link.send_depth);
+    try testing.expectEqual(0, ctx.client().link.send_depth);
     try ctx.processMessage(.{ .id = 62, .method = "Runtime.evaluate", .params = .{ .expression = "6 * 7" } });
     try ctx.expectSentResult(.{ .result = .{ .type = "number", .value = 42 } }, .{ .id = 62 });
 }

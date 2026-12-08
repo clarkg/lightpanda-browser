@@ -158,8 +158,8 @@ fn setLifecycleEventsEnabled(cmd: *CDP.Command) !void {
             const loader_id = &id.toLoaderId(frame._loader_id);
 
             const now = lp.datetime.timestamp(.boot);
-            try sendLifecycleEvent(target, attached.id.slice(), "DOMContentLoaded", now, frame_id, loader_id);
-            try sendLifecycleEvent(target, attached.id.slice(), "load", now, frame_id, loader_id);
+            try sendLifecycleEvent(attached, "DOMContentLoaded", now, frame_id, loader_id);
+            try sendLifecycleEvent(attached, "load", now, frame_id, loader_id);
 
             // Dispatch network events only for complete page, ie. w/ real nav
             // done.
@@ -169,13 +169,13 @@ fn setLifecycleEventsEnabled(cmd: *CDP.Command) !void {
                 const http_buffered = http_client.dispatch_count;
                 const total_network_activity = http_active + http_buffered + http_client.intercepted;
                 if (frame._notified_network_almost_idle.check(total_network_activity <= 2)) {
-                    try sendLifecycleEvent(target, attached.id.slice(), "networkAlmostIdle", now, frame_id, loader_id);
+                    try sendLifecycleEvent(attached, "networkAlmostIdle", now, frame_id, loader_id);
                 }
                 if (frame._notified_network_idle.check(total_network_activity == 0)) {
-                    try sendLifecycleEvent(target, attached.id.slice(), "networkIdle", now, frame_id, loader_id);
+                    try sendLifecycleEvent(attached, "networkIdle", now, frame_id, loader_id);
                 }
                 if (frame.checkSettled()) {
-                    try sendLifecycleEvent(target, attached.id.slice(), "settled", now, frame_id, loader_id);
+                    try sendLifecycleEvent(attached, "settled", now, frame_id, loader_id);
                 }
             }
         },
@@ -410,7 +410,7 @@ fn navigate(cmd: *CDP.Command) !void {
 // target's oldest one. It is chosen now, so the reply never moves to a session
 // attached later. A target with no session answers SessionIdNotLoaded.
 fn replySessionId(cmd: *const CDP.Command, target: *const CDP.Target) ![]const u8 {
-    const oldest = target.bc.defaultSession(target) orelse return error.SessionIdNotLoaded;
+    const oldest = target.bc.defaultSession(target, cmd.client) orelse return error.SessionIdNotLoaded;
     return cmd.routing_session_id orelse oldest.id.slice();
 }
 
@@ -516,7 +516,7 @@ const NavigationEntry = struct {
 
 fn getNavigationHistory(cmd: *CDP.Command) !void {
     const target = try cmd.target();
-    if (target.bc.defaultSession(target) == null) {
+    if (target.bc.defaultSession(target, cmd.client) == null) {
         return error.SessionIdNotLoaded;
     }
 
@@ -707,10 +707,10 @@ pub fn frameCreated(target: *CDP.Target) !void {
 // failed") so the client isn't left waiting on the command id forever.
 pub fn frameNavigateFailed(target: *CDP.Target, event: *const Notification.FrameNavigateFailed) !void {
     const session_id = event.opts.cdp_session_id orelse return;
-    if (!target.bc.attached_sessions.contains(session_id)) return;
+    const attached = target.bc.attached_sessions.get(session_id) orelse return;
 
     const input_id = event.opts.cdp_id orelse return;
-    try target.cdp.sendJSON(.{
+    try attached.client.sendJSON(.{
         .id = input_id,
         .result = .{
             .frameId = &id.toFrameId(event.frame_id),
@@ -749,8 +749,6 @@ pub fn frameNavigated(arena: Allocator, target: *CDP.Target, event: *const Notif
     const frame_id = &id.toFrameId(event.frame_id);
     const loader_id = &id.toLoaderId(event.loader_id);
 
-    var cdp = target.cdp;
-
     // Drivers are sensitive to the order of events. Some more than others.
     // The result for the Page.navigate seems like it _must_ come after
     // the frameStartedLoading, but before any lifecycleEvent. So we
@@ -758,7 +756,7 @@ pub fn frameNavigated(arena: Allocator, target: *CDP.Target, event: *const Notif
     // passed back into the notification.
     if (event.opts.cdp_id) |input_id| {
         if (event.opts.cdp_session_id) |response_session_id| {
-            if (target.bc.attached_sessions.contains(response_session_id)) try cdp.sendJSON(.{
+            if (target.bc.attached_sessions.get(response_session_id)) |attached| try attached.client.sendJSON(.{
                 .id = input_id,
                 .result = .{
                     .frameId = frame_id,
@@ -981,18 +979,18 @@ fn emitLifecycleEvent(target: *CDP.Target, name: []const u8, timestamp: u64, fra
     var it = target.sessionsWith(.lifecycle);
     while (it.next()) |attached| {
         if (attached.domains.contains(.page)) {
-            try sendLifecycleEvent(target, attached.id.slice(), name, timestamp, frame_id, loader_id);
+            try sendLifecycleEvent(attached, name, timestamp, frame_id, loader_id);
         }
     }
 }
 
-fn sendLifecycleEvent(target: *CDP.Target, session_id: []const u8, name: []const u8, timestamp: u64, frame_id: []const u8, loader_id: []const u8) !void {
-    return target.cdp.sendEvent("Page.lifecycleEvent", LifecycleEvent{
+fn sendLifecycleEvent(attached: *const CDP.BrowserContext.AttachedSession, name: []const u8, timestamp: u64, frame_id: []const u8, loader_id: []const u8) !void {
+    return attached.sendEvent("Page.lifecycleEvent", LifecycleEvent{
         .name = name,
         .frameId = frame_id,
         .loaderId = loader_id,
         .timestamp = timestamp,
-    }, .{ .session_id = session_id });
+    });
 }
 
 // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-handleJavaScriptDialog
@@ -1817,7 +1815,7 @@ test "cdp.page: Page events go to each session that enabled Page" {
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-PE", .url = "cdp/dom1.html", .target_id = "FID-00000000PE".*, .session_id = "SID-PRIMARY" });
     const target = try testing.firstTarget(bc);
-    _ = try bc.attachSession(target, "SID-AUX", null);
+    _ = try bc.attachSession(target, ctx.client(), "SID-AUX", null);
 
     // Only the second session enables Page.
     try ctx.processMessage(.{ .id = 1, .method = "Page.enable", .sessionId = "SID-AUX" });
@@ -1849,7 +1847,7 @@ test "cdp.page: lifecycle events go to each session that enabled them and Page" 
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-LC", .url = "cdp/dom1.html", .target_id = "FID-00000000LC".*, .session_id = "SID-PRIMARY" });
     const target = try testing.firstTarget(bc);
-    _ = try bc.attachSession(target, "SID-AUX", null);
+    _ = try bc.attachSession(target, ctx.client(), "SID-AUX", null);
 
     // The second session turns lifecycle events on without Page: the replay
     // goes to it alone.
@@ -1889,7 +1887,7 @@ test "cdp.page: a command with no session uses the target's oldest session" {
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-NS", .url = "cdp/dom1.html", .target_id = "FID-00000000NS".*, .session_id = "SID-OLDEST" });
     const target = try testing.firstTarget(bc);
-    _ = try bc.attachSession(target, "SID-AUX", null);
+    _ = try bc.attachSession(target, ctx.client(), "SID-AUX", null);
     var runner = target.session.runner(.{});
 
     try ctx.processMessage(.{ .id = 1, .method = "Runtime.evaluate", .params = .{ .expression = "1 + 1", .returnByValue = true } });
@@ -1926,7 +1924,7 @@ test "cdp.page: commands after the oldest session detaches use the sessions left
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-SL", .url = "cdp/dom1.html", .target_id = "FID-00000000SL".*, .session_id = "SID-OLDEST" });
     const target = try testing.firstTarget(bc);
-    _ = try bc.attachSession(target, "SID-AUX", null);
+    _ = try bc.attachSession(target, ctx.client(), "SID-AUX", null);
     var runner = target.session.runner(.{});
     try ctx.processMessage(.{ .id = 1, .method = "Target.detachFromTarget", .params = .{ .sessionId = "SID-OLDEST" } });
 
@@ -1950,7 +1948,7 @@ test "cdp.page: a session keeps its events after the oldest session detaches" {
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-KE", .url = "cdp/dom1.html", .target_id = "FID-00000000KE".*, .session_id = "SID-OLDEST" });
     const target = try testing.firstTarget(bc);
-    _ = try bc.attachSession(target, "SID-AUX", null);
+    _ = try bc.attachSession(target, ctx.client(), "SID-AUX", null);
     try ctx.processMessage(.{ .id = 1, .method = "Page.enable", .sessionId = "SID-AUX" });
     try ctx.processMessage(.{ .id = 2, .method = "Page.setLifecycleEventsEnabled", .sessionId = "SID-AUX", .params = .{ .enabled = true } });
     try ctx.processMessage(.{ .id = 3, .method = "Network.enable", .sessionId = "SID-AUX" });
@@ -2832,7 +2830,7 @@ test "cdp.frame: reload replays POST navigation" {
     _ = try cdp_inst.createBrowserContext();
     var bc = &cdp_inst.browser_context.?;
     bc.id = "BID-A6";
-    _ = try bc.attachSession(try bc.createTarget(), "SID-X", null);
+    _ = try bc.attachSession(try bc.createTarget(), ctx.client(), "SID-X", null);
     const target = try testing.firstTarget(bc);
     target.target_id = "TID-A6-0000000".*;
 
@@ -2885,7 +2883,7 @@ test "cdp.frame: reload after POST→redirect drops the POST" {
     _ = try cdp_inst.createBrowserContext();
     var bc = &cdp_inst.browser_context.?;
     bc.id = "BID-A6R";
-    _ = try bc.attachSession(try bc.createTarget(), "SID-XR", null);
+    _ = try bc.attachSession(try bc.createTarget(), ctx.client(), "SID-XR", null);
     const target = try testing.firstTarget(bc);
     target.target_id = "TID-A6R-000000".*;
 
@@ -3212,7 +3210,7 @@ test "cdp.frame: first navigation of a pristine bootstrap about:blank navigates 
 
     var bc = try ctx.loadBrowserContext(.{ .id = "BID-PRS", .target_id = "TID-PRS-000000".* });
     const target = try testing.firstTarget(bc);
-    _ = try target.bc.attachSession(target, "SID-PRS", null);
+    _ = try target.bc.attachSession(target, ctx.client(), "SID-PRS", null);
     _ = try bc.session.createPage();
     const before = target.mainFrame() orelse unreachable;
     try testing.expectEqualSlices(u8, "about:blank", before.url);
@@ -3241,7 +3239,7 @@ test "cdp.frame: anchor click sends Referer matching the originating page" {
     _ = try cdp_inst.createBrowserContext();
     var bc = &cdp_inst.browser_context.?;
     bc.id = "BID-A18";
-    _ = try bc.attachSession(try bc.createTarget(), "SID-A18", null);
+    _ = try bc.attachSession(try bc.createTarget(), ctx.client(), "SID-A18", null);
     const target = try testing.firstTarget(bc);
     target.target_id = "TID-A18-000000".*;
 
@@ -3292,7 +3290,7 @@ test "cdp.frame: address-bar Page.navigate sends no Referer" {
     _ = try cdp_inst.createBrowserContext();
     var bc = &cdp_inst.browser_context.?;
     bc.id = "BID-A18B";
-    _ = try bc.attachSession(try bc.createTarget(), "SID-A18B", null);
+    _ = try bc.attachSession(try bc.createTarget(), ctx.client(), "SID-A18B", null);
     const target = try testing.firstTarget(bc);
     target.target_id = "TID-A18B-00000".*;
 
@@ -3766,7 +3764,7 @@ test "cdp.page: init scripts run per session in attach order and stop when their
     var ctx = try testing.context();
     defer ctx.deinit();
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-IS", .session_id = "SID-A", .target_id = "TID-IS-0000000".*, .url = "hi.html" });
-    _ = try bc.attachSession(try testing.firstTarget(bc), "SID-B", null);
+    _ = try bc.attachSession(try testing.firstTarget(bc), ctx.client(), "SID-B", null);
     try ctx.processMessage(.{ .id = 20, .method = "Page.enable", .sessionId = "SID-A" });
     try ctx.processMessage(.{ .id = 21, .method = "Page.enable", .sessionId = "SID-B" });
     try ctx.processMessage(.{ .id = 1, .method = "Page.addScriptToEvaluateOnNewDocument", .sessionId = "SID-B", .params = .{ .source = orderScript("b1") } });
@@ -3790,7 +3788,7 @@ test "cdp.page: a session's init scripts run only while it has Page enabled" {
     var ctx = try testing.context();
     defer ctx.deinit();
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-IG", .session_id = "SID-A", .target_id = "TID-IG-0000000".*, .url = "hi.html" });
-    _ = try bc.attachSession(try testing.firstTarget(bc), "SID-B", null);
+    _ = try bc.attachSession(try testing.firstTarget(bc), ctx.client(), "SID-B", null);
     try ctx.processMessage(.{ .id = 1, .method = "Page.enable", .sessionId = "SID-B" });
     try ctx.processMessage(.{ .id = 2, .method = "Page.addScriptToEvaluateOnNewDocument", .sessionId = "SID-A", .params = .{ .source = orderScript("a1") } });
     try expectInitScripts(&ctx, bc, 3, "undefined");
@@ -3810,7 +3808,7 @@ test "cdp.page: a session removes only its own init scripts" {
     var ctx = try testing.context();
     defer ctx.deinit();
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-IR", .session_id = "SID-A", .target_id = "TID-IR-0000000".*, .url = "hi.html" });
-    _ = try bc.attachSession(try testing.firstTarget(bc), "SID-B", null);
+    _ = try bc.attachSession(try testing.firstTarget(bc), ctx.client(), "SID-B", null);
     try ctx.processMessage(.{ .id = 20, .method = "Page.enable", .sessionId = "SID-A" });
     try ctx.processMessage(.{ .id = 21, .method = "Page.enable", .sessionId = "SID-B" });
     try ctx.processMessage(.{ .id = 1, .method = "Page.addScriptToEvaluateOnNewDocument", .sessionId = "SID-A", .params = .{ .source = orderScript("a1") } });
@@ -3849,8 +3847,8 @@ test "cdp.page: a session that detaches during its own init script runs no more 
     defer ctx.deinit();
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-ID", .session_id = "SID-P", .target_id = "TID-ID-0000000".*, .url = "hi.html" });
     const target = try testing.firstTarget(bc);
-    _ = try bc.attachSession(target, "SID-A", null);
-    _ = try bc.attachSession(target, "SID-B", null);
+    _ = try bc.attachSession(target, ctx.client(), "SID-A", null);
+    _ = try bc.attachSession(target, ctx.client(), "SID-B", null);
     try ctx.processMessage(.{ .id = 20, .method = "Page.enable", .sessionId = "SID-A" });
     try ctx.processMessage(.{ .id = 21, .method = "Page.enable", .sessionId = "SID-B" });
     const sync_xhr = orderScript("a1") ++

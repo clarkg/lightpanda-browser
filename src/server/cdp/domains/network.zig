@@ -2157,7 +2157,7 @@ test "cdp.Network: worker requests emit network events" {
     _ = try cdp.createBrowserContext();
     var bc = &cdp.browser_context.?;
     bc.id = "BID-NW";
-    _ = try bc.attachSession(try bc.createTarget(), "SID-NW", null);
+    _ = try bc.attachSession(try bc.createTarget(), ctx.client(), "SID-NW", null);
     (try testing.firstTarget(bc)).target_id = "TID-NW-0000000".*;
 
     try ctx.processMessage(.{ .id = 1, .method = "Network.enable" });
@@ -2215,7 +2215,7 @@ test "cdp.Network: events go to each session that enabled Network" {
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-NS", .session_id = "SID-NS", .url = "cdp/dom1.html" });
     const target = try testing.firstTarget(bc);
-    _ = try bc.attachSession(target, "SID-AUX", null);
+    _ = try bc.attachSession(target, ctx.client(), "SID-AUX", null);
 
     // Only the second session enables Network.
     try ctx.processMessage(.{ .id = 1, .method = "Network.enable", .sessionId = "SID-AUX" });
@@ -2252,7 +2252,7 @@ test "cdp.Network: a session that never enabled Network gets no events" {
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-NS", .session_id = "SID-NS", .url = "cdp/dom1.html" });
     const target = try testing.firstTarget(bc);
-    _ = try bc.attachSession(target, "SID-AUX", null);
+    _ = try bc.attachSession(target, ctx.client(), "SID-AUX", null);
 
     try ctx.processMessage(.{ .id = 1, .method = "Network.enable", .sessionId = "SID-AUX" });
     try ctx.processMessage(.{ .id = 2, .method = "Target.detachFromTarget", .params = .{ .sessionId = "SID-AUX" } });
@@ -2297,7 +2297,7 @@ test "cdp.network: extra headers stop applying when the last Network session det
     var ctx = try testing.context();
     defer ctx.deinit();
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-EH", .session_id = "SID-A", .target_id = "TID-EH-0000000".*, .url = "hi.html" });
-    _ = try bc.attachSession(try testing.firstTarget(bc), "SID-B", null);
+    _ = try bc.attachSession(try testing.firstTarget(bc), ctx.client(), "SID-B", null);
     try ctx.processMessage(.{ .id = 1, .method = "Network.enable", .sessionId = "SID-B" });
     try ctx.processMessage(.{ .id = 2, .method = "Network.setExtraHTTPHeaders", .sessionId = "SID-B", .params = .{ .headers = .{ .@"X-Hop" = "from-b" } } });
     try ctx.expectSentResult(null, .{ .id = 2, .session_id = "SID-B" });
@@ -2344,7 +2344,7 @@ test "cdp.network: extra headers merge in attach order and stop applying when th
     var ctx = try testing.context();
     defer ctx.deinit();
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-EM", .session_id = "SID-A", .target_id = "TID-EM-0000000".*, .url = "hi.html" });
-    _ = try bc.attachSession(try testing.firstTarget(bc), "SID-B", null);
+    _ = try bc.attachSession(try testing.firstTarget(bc), ctx.client(), "SID-B", null);
     try ctx.processMessage(.{ .id = 1, .method = "Network.enable", .sessionId = "SID-A" });
     try ctx.processMessage(.{ .id = 2, .method = "Network.enable", .sessionId = "SID-B" });
     try ctx.processMessage(.{ .id = 3, .method = "Network.setExtraHTTPHeaders", .sessionId = "SID-B", .params = .{ .headers = .{ .X = "b", .XB = "b" } } });
@@ -2363,7 +2363,7 @@ test "cdp.network: a session's extra headers apply only while it has Network on"
     var ctx = try testing.context();
     defer ctx.deinit();
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-EN", .session_id = "SID-A", .target_id = "TID-EN-0000000".*, .url = "hi.html" });
-    _ = try bc.attachSession(try testing.firstTarget(bc), "SID-B", null);
+    _ = try bc.attachSession(try testing.firstTarget(bc), ctx.client(), "SID-B", null);
     try ctx.processMessage(.{ .id = 1, .method = "Network.setExtraHTTPHeaders", .sessionId = "SID-A", .params = .{ .headers = .{ .X = "a", .XA = "a" } } });
     try ctx.processMessage(.{ .id = 2, .method = "Network.enable", .sessionId = "SID-B" });
     try ctx.expectSentResult(null, .{ .id = 2, .session_id = "SID-B" });

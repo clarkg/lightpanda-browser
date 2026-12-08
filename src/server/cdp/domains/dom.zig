@@ -388,7 +388,7 @@ fn resolveNode(cmd: *CDP.Command) !void {
     defer ls.deinit();
 
     // The object id is minted on the command's session; only that session can unwrap it later.
-    const inspector_session = try target.inspectorSession(cmd.routing_session_id);
+    const inspector_session = try target.inspectorSession(cmd);
 
     // node._node is a *DOMNode we need this to be able to find its most derived type e.g. Node -> Element -> HTMLElement
     // So we use the Node.Union when retrieve the value from the environment
@@ -455,7 +455,7 @@ fn describeNode(cmd: *CDP.Command) !void {
 
     const target = try cmd.target();
 
-    const node = try getNode(cmd.arena, target, cmd.routing_session_id, params.nodeId, params.backendNodeId, params.objectId);
+    const node = try getNode(cmd.arena, target, cmd, params.nodeId, params.backendNodeId, params.objectId);
 
     return cmd.sendResult(.{ .node = try target.nodeWriter(node, .{ .depth = params.depth, .pierce = params.pierce }) }, .{});
 }
@@ -520,7 +520,7 @@ fn scrollIntoViewIfNeeded(cmd: *CDP.Command) !void {
 
     // We retrieve the node to at least check if it exists and is valid.
     const target = try cmd.target();
-    const node = try getNode(cmd.arena, target, cmd.routing_session_id, params.nodeId, params.backendNodeId, params.objectId);
+    const node = try getNode(cmd.arena, target, cmd, params.nodeId, params.backendNodeId, params.objectId);
 
     switch (node.dom._type) {
         .element => {
@@ -542,7 +542,7 @@ fn scrollIntoViewIfNeeded(cmd: *CDP.Command) !void {
 
 /// `session_id` belongs to the command; a remote object id only resolves on
 /// the inspector session that minted it.
-pub fn getNode(arena: Allocator, target: *CDP.Target, session_id: ?[]const u8, node_id: ?NodeRegistry.Id, backend_node_id: ?NodeRegistry.Id, object_id: ?[]const u8) !*NodeRegistry.Node {
+pub fn getNode(arena: Allocator, target: *CDP.Target, cmd: *const CDP.Command, node_id: ?NodeRegistry.Id, backend_node_id: ?NodeRegistry.Id, object_id: ?[]const u8) !*NodeRegistry.Node {
     const input_node_id = node_id orelse backend_node_id;
     if (input_node_id) |input_node_id_| {
         return target.node_registry.lookup_by_id.get(input_node_id_) orelse return error.NodeNotFound;
@@ -554,7 +554,7 @@ pub fn getNode(arena: Allocator, target: *CDP.Target, session_id: ?[]const u8, n
         defer ls.deinit();
 
         // Retrieve the object from which ever context it is in.
-        const inspector_session = try target.inspectorSession(session_id);
+        const inspector_session = try target.inspectorSession(cmd);
         const parser_node = try inspector_session.getNodePtr(arena, object_id_, &ls.local);
         return try target.node_registry.register(@ptrCast(@alignCast(parser_node)));
     }
@@ -573,7 +573,7 @@ fn getContentQuads(cmd: *CDP.Command) !void {
     const target = try cmd.target();
     const frame = target.mainFrame() orelse return error.FrameNotLoaded;
 
-    const node = try getNode(cmd.arena, target, cmd.routing_session_id, params.nodeId, params.backendNodeId, params.objectId);
+    const node = try getNode(cmd.arena, target, cmd, params.nodeId, params.backendNodeId, params.objectId);
 
     // TODO implement for document.
     // Most likely document would require some hierachgy in the renderer. It is left unimplemented till we have a good example.
@@ -609,7 +609,7 @@ fn getBoxModel(cmd: *CDP.Command) !void {
     const target = try cmd.target();
     const frame = target.mainFrame() orelse return error.FrameNotLoaded;
 
-    const node = try getNode(cmd.arena, target, cmd.routing_session_id, params.nodeId, params.backendNodeId, params.objectId);
+    const node = try getNode(cmd.arena, target, cmd, params.nodeId, params.backendNodeId, params.objectId);
 
     // TODO implement for document.
     // Text gets the bounding box of its lines, as in Chrome.
@@ -695,7 +695,7 @@ fn getOuterHTML(cmd: *CDP.Command) !void {
     const target = try cmd.target();
     const frame = target.mainFrame() orelse return error.FrameNotLoaded;
 
-    const node = try getNode(cmd.arena, target, cmd.routing_session_id, params.nodeId, params.backendNodeId, params.objectId);
+    const node = try getNode(cmd.arena, target, cmd, params.nodeId, params.backendNodeId, params.objectId);
 
     var aw = std.Io.Writer.Allocating.init(cmd.arena);
     try dump.deep(node.dom, .{}, &aw.writer, frame);
@@ -709,7 +709,7 @@ fn requestNode(cmd: *CDP.Command) !void {
     })) orelse return error.InvalidParams;
 
     const target = try cmd.target();
-    const node = try getNode(cmd.arena, target, cmd.routing_session_id, null, null, params.objectId);
+    const node = try getNode(cmd.arena, target, cmd, null, null, params.objectId);
 
     return cmd.sendResult(.{ .nodeId = node.id }, .{});
 }
@@ -730,7 +730,7 @@ fn setFileInputFiles(cmd: *CDP.Command) !void {
     const target = try cmd.target();
     const root = target.mainFrame() orelse return error.FrameNotLoaded;
 
-    const node = try getNode(cmd.arena, target, cmd.routing_session_id, params.nodeId, params.backendNodeId, params.objectId);
+    const node = try getNode(cmd.arena, target, cmd, params.nodeId, params.backendNodeId, params.objectId);
     const element = node.dom.is(DOMNode.Element) orelse return error.NodeIsNotAnElement;
     const input = element.is(Input) orelse return error.NotAnInputElement;
     if (input._input_type != .file) return error.NotAFileInput;
@@ -763,7 +763,7 @@ fn focus(cmd: *CDP.Command) !void {
     const target = try cmd.target();
     const frame = target.mainFrame() orelse return error.FrameNotLoaded;
 
-    const node = try getNode(cmd.arena, target, cmd.routing_session_id, params.nodeId, params.backendNodeId, params.objectId);
+    const node = try getNode(cmd.arena, target, cmd, params.nodeId, params.backendNodeId, params.objectId);
     const element = node.dom.is(DOMNode.Element) orelse return error.NodeIsNotAnElement;
     if (element.isFocusable(frame) == false) {
         return cmd.sendError(-32000, "Element is not focusable", .{});
@@ -1552,7 +1552,7 @@ test "cdp.dom: remote object ids belong to the session that minted them" {
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-RO", .url = "cdp/dom1.html", .target_id = "FID-000000000R".*, .session_id = "SID-PRIMARY" });
     const target = try testing.firstTarget(bc);
-    _ = try bc.attachSession(target, "SID-AUX", null);
+    _ = try bc.attachSession(target, ctx.client(), "SID-AUX", null);
 
     const root = target.mainFrame() orelse unreachable;
     const html = root.document.getDocumentElement() orelse unreachable;
@@ -1861,7 +1861,7 @@ test "cdp.dom: setChildNodes goes to the session that asked" {
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-SCN", .url = "cdp/dom1.html", .target_id = "FID-0000000SCN".*, .session_id = "SID-PRIMARY" });
     const target = try testing.firstTarget(bc);
-    _ = try bc.attachSession(target, "SID-AUX", null);
+    _ = try bc.attachSession(target, ctx.client(), "SID-AUX", null);
     const document_node = try target.node_registry.register(target.mainFrame().?.document.asNode());
 
     // The second session asks for a <p>: it gets the path to it.
@@ -1890,7 +1890,7 @@ test "cdp.dom: documentUpdated goes to each session with DOM on" {
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-DU", .url = "cdp/dom1.html", .target_id = "FID-00000000DU".*, .session_id = "SID-PRIMARY" });
     const target = try testing.firstTarget(bc);
-    _ = try bc.attachSession(target, "SID-AUX", null);
+    _ = try bc.attachSession(target, ctx.client(), "SID-AUX", null);
 
     // Only the second session enables DOM.
     try ctx.processMessage(.{ .id = 1, .method = "DOM.enable", .sessionId = "SID-AUX" });
