@@ -1898,6 +1898,103 @@ test "cdp.page: lifecycle events go to each session that enabled them and Page" 
     try testing.expectEqual(2, try ctx.countSentEvents("Page.loadEventFired", "SID-AUX"));
 }
 
+// A command with no sessionId uses the target's oldest session, so its reply
+// carries that session's id. A Page.navigate reply goes to the session chosen
+// when the command arrived. With no session on the target, each method keeps
+// its own answer.
+test "cdp.page: a command with no session uses the target's oldest session" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-NS", .url = "cdp/dom1.html", .target_id = "FID-00000000NS".*, .session_id = "SID-OLDEST" });
+    const target = try testing.firstTarget(bc);
+    _ = try bc.attachSession(target, "SID-AUX", null);
+    var runner = target.session.runner(.{});
+
+    try ctx.processMessage(.{ .id = 1, .method = "Runtime.evaluate", .params = .{ .expression = "1 + 1", .returnByValue = true } });
+    try ctx.expectSentResult(.{ .result = .{ .value = 2 } }, .{ .id = 1, .session_id = "SID-OLDEST" });
+    try ctx.processMessage(.{ .id = 2, .method = "Page.navigate", .params = .{ .url = "http://127.0.0.1:9582/src/browser/tests/cdp/dom1.html?oldest" } });
+    try runner.waitForFrame(target.frame_id.?, 2000, .{ .until = .done });
+    try ctx.expectSentResult(null, .{ .id = 2, .session_id = "SID-OLDEST" });
+
+    // The session the reply was for detaches before it: the reply is dropped.
+    try ctx.processMessage(.{ .id = 3, .method = "Page.navigate", .params = .{ .url = "http://127.0.0.1:9582/src/browser/tests/cdp/dom1.html?dropped" } });
+    try ctx.processMessage(.{ .id = 4, .method = "Target.detachFromTarget", .params = .{ .sessionId = "SID-OLDEST" } });
+    try runner.waitForFrame(target.frame_id.?, 2000, .{ .until = .done });
+    try testing.expect(std.mem.endsWith(u8, target.mainFrame().?.url, "?dropped"));
+    try testing.expectError(error.MessageNotFound, testing.sentResult(&ctx, 3));
+
+    try ctx.processMessage(.{ .id = 5, .method = "Target.detachFromTarget", .params = .{ .sessionId = "SID-AUX" } });
+    try ctx.processMessage(.{ .id = 6, .method = "Runtime.evaluate", .params = .{ .expression = "1 + 1" } });
+    try ctx.expectSentError(-31998, "SessionNotAttached", .{ .id = 6 });
+    try ctx.processMessage(.{ .id = 7, .method = "Page.navigate", .params = .{ .url = "http://127.0.0.1:9582/src/browser/tests/cdp/dom1.html" } });
+    try ctx.expectSentError(-31998, "SessionIdNotLoaded", .{ .id = 7 });
+    try ctx.processMessage(.{ .id = 8, .method = "Page.getNavigationHistory" });
+    try ctx.expectSentError(-31998, "SessionIdNotLoaded", .{ .id = 8 });
+    try ctx.processMessage(.{ .id = 9, .method = "Fetch.enable" });
+    try ctx.expectSentError(-31998, "UnknownSessionId", .{ .id = 9 });
+    try ctx.processMessage(.{ .id = 10, .method = "Log.enable" });
+    try ctx.expectSentResult(null, .{ .id = 10 });
+}
+
+// As in Chrome, the sessions left on a tab whose oldest session detached keep
+// driving it, and a command with no session uses the oldest of them.
+test "cdp.page: commands after the oldest session detaches use the sessions left" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-SL", .url = "cdp/dom1.html", .target_id = "FID-00000000SL".*, .session_id = "SID-OLDEST" });
+    const target = try testing.firstTarget(bc);
+    _ = try bc.attachSession(target, "SID-AUX", null);
+    var runner = target.session.runner(.{});
+    try ctx.processMessage(.{ .id = 1, .method = "Target.detachFromTarget", .params = .{ .sessionId = "SID-OLDEST" } });
+
+    try ctx.processMessage(.{ .id = 2, .method = "Page.navigate", .sessionId = "SID-AUX", .params = .{ .url = "http://127.0.0.1:9582/src/browser/tests/cdp/dom1.html?aux" } });
+    try runner.waitForFrame(target.frame_id.?, 2000, .{ .until = .done });
+    try ctx.expectSentResult(null, .{ .id = 2, .session_id = "SID-AUX" });
+
+    try ctx.processMessage(.{ .id = 3, .method = "Page.navigate", .params = .{ .url = "http://127.0.0.1:9582/src/browser/tests/cdp/dom1.html?sessionless" } });
+    try runner.waitForFrame(target.frame_id.?, 2000, .{ .until = .done });
+    try ctx.expectSentResult(null, .{ .id = 3, .session_id = "SID-AUX" });
+    try ctx.processMessage(.{ .id = 4, .method = "Runtime.evaluate", .params = .{ .expression = "location.search", .returnByValue = true } });
+    try ctx.expectSentResult(.{ .result = .{ .value = "?sessionless" } }, .{ .id = 4, .session_id = "SID-AUX" });
+}
+
+// As in Chrome, a tab whose oldest session detached keeps sending each session
+// left the Page, lifecycle, Network and Runtime events it enabled, and runs its
+// init scripts.
+test "cdp.page: a session keeps its events after the oldest session detaches" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-KE", .url = "cdp/dom1.html", .target_id = "FID-00000000KE".*, .session_id = "SID-OLDEST" });
+    const target = try testing.firstTarget(bc);
+    _ = try bc.attachSession(target, "SID-AUX", null);
+    try ctx.processMessage(.{ .id = 1, .method = "Page.enable", .sessionId = "SID-AUX" });
+    try ctx.processMessage(.{ .id = 2, .method = "Page.setLifecycleEventsEnabled", .sessionId = "SID-AUX", .params = .{ .enabled = true } });
+    try ctx.processMessage(.{ .id = 3, .method = "Network.enable", .sessionId = "SID-AUX" });
+    try ctx.processMessage(.{ .id = 4, .method = "Runtime.enable", .sessionId = "SID-AUX" });
+    try ctx.processMessage(.{ .id = 5, .method = "Page.addScriptToEvaluateOnNewDocument", .sessionId = "SID-AUX", .params = .{ .source = "globalThis.auxInit = true" } });
+    const replayed = try ctx.countSentEvents("Page.lifecycleEvent", "SID-AUX");
+
+    try ctx.processMessage(.{ .id = 6, .method = "Target.detachFromTarget", .params = .{ .sessionId = "SID-OLDEST" } });
+    try ctx.processMessage(.{ .id = 7, .method = "Runtime.evaluate", .sessionId = "SID-AUX", .params = .{
+        .expression = "location.href = 'http://127.0.0.1:9582/src/browser/tests/cdp/dom1.html?script'",
+    } });
+    var runner = target.session.runner(.{});
+    try runner.waitForFrame(target.frame_id.?, 2000, .{ .until = .done });
+
+    try expectPageEvents(&ctx, "SID-AUX", 1);
+    try testing.expect(try ctx.countSentEvents("Page.lifecycleEvent", "SID-AUX") > replayed);
+    try testing.expect(try ctx.countSentEvents("Network.requestWillBeSent", "SID-AUX") > 0);
+    try testing.expect(try ctx.countSentEvents("Runtime.executionContextsCleared", "SID-AUX") > 0);
+    try ctx.processMessage(.{ .id = 8, .method = "Runtime.evaluate", .sessionId = "SID-AUX", .params = .{ .expression = "globalThis.auxInit", .returnByValue = true } });
+    try ctx.expectSentResult(.{ .result = .{ .value = true } }, .{ .id = 8, .session_id = "SID-AUX" });
+
+    try ctx.processMessage(.{ .id = 9, .method = "Runtime.evaluate", .sessionId = "SID-AUX", .params = .{ .expression = "history.pushState({}, '', '?pushed')" } });
+    try testing.expectEqual(1, try ctx.countSentEvents("Page.navigatedWithinDocument", "SID-AUX"));
+}
+
 // Navigates the target to cdp/dom1.html plus `query` from its first session.
 fn navigateDom1(ctx: *testing.TestContext, target: *CDP.Target, msg_id: usize, comptime query: []const u8) !void {
     try ctx.processMessage(.{ .id = msg_id, .method = "Page.navigate", .sessionId = target.session_id.?, .params = .{

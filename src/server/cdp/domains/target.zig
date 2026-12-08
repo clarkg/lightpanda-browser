@@ -1967,6 +1967,25 @@ test "cdp.target: a browser session's detach ends its scope" {
 // Chrome C3. Turning auto-attach on attaches every existing page the scope
 // has no automatic session on, an explicit session notwithstanding, without
 // a wait. Turning it on again attaches nothing more.
+// As in Chrome, a browser session's attach to a tab with no session is
+// reported on that browser session and ends with it.
+test "cdp.target: a browser session's first attach to a tab ends with it" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-9", .target_id = "TID-000000000B".* });
+
+    try ctx.processMessage(.{ .id = 1, .method = "Target.attachToBrowserTarget" });
+    try ctx.processMessage(.{ .id = 2, .method = "Target.attachToTarget", .sessionId = "BSID-1", .params = .{ .targetId = "TID-000000000B" } });
+    try ctx.expectSentResult(.{ .sessionId = "SID-1" }, .{ .id = 2, .session_id = "BSID-1" });
+    try ctx.expectSentEvent("Target.attachedToTarget", .{ .sessionId = "SID-1", .targetInfo = .{ .targetId = "TID-000000000B" } }, .{ .session_id = "BSID-1" });
+
+    try ctx.processMessage(.{ .id = 3, .method = "Target.detachFromTarget", .params = .{ .sessionId = "BSID-1" } });
+    try ctx.expectSentResult(null, .{ .id = 3 });
+    try testing.expectEqual(0, bc.attached_sessions.count());
+    try ctx.processMessage(.{ .id = 4, .method = "Runtime.evaluate", .sessionId = "SID-1", .params = .{ .expression = "1" } });
+    try ctx.expectSentError(-32001, "Unknown sessionId", .{ .id = 4 });
+}
+
 test "cdp.target: turning auto-attach on attaches the existing pages" {
     var ctx = try testing.context();
     defer ctx.deinit();
