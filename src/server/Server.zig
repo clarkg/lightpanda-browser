@@ -5493,3 +5493,47 @@ test "server: a client that leaves while a page is open is let go at once" {
     // up to a second.
     try testing.expect(lp.datetime.milliTimestamp(.boot) - start < 2000);
 }
+
+// A client that stops reading: the first send to it that can't finish within
+// the deadline lets it go, once. The others' commands then neither wait for
+// it again nor fail on it: a new page is attached to it by its auto-attach
+// too, and the creator still gets its reply. Chrome buffers for a slow
+// client instead, so its other clients never wait (measured, Chrome 158).
+test "server: a client that stops reading holds the others up once, then is let go" {
+    var lt = try LoopTest.init();
+    defer lt.deinit();
+    var browser = try lt.postBrowser("");
+    var b = try LoopClient.rejoin(&lt, browser.path());
+    defer b.deinit();
+    var a = try LoopClient.open(&lt, browser.path());
+    defer a.deinit();
+    // A takes little at a time, so one message fills its socket.
+    const small = std.mem.toBytes(@as(c_int, 64 * 1024));
+    try posix.setsockopt(a.socket, posix.SOL.SOCKET, posix.SO.RCVBUF, &small);
+
+    var page = try b.newPage(test_page);
+    try b.waitLoaded(page.session());
+    var page_a = page;
+    try a.attach(&page_a);
+    (try a.command("Runtime.enable", "{}", page_a.session())).deinit();
+    (try a.command("Target.setAutoAttach", auto_attach, null)).deinit();
+
+    // From here A reads nothing. Each console message, which goes to A's
+    // session, is larger than A's socket holds.
+    const flood = "console.log('x'.repeat(8 << 20)); 1";
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualSlices(u8, "1", try b.evaluate(page.session(), flood, &buf));
+
+    const start = lp.datetime.milliTimestamp(.boot);
+    try testing.expectEqualSlices(u8, "1", try b.evaluate(page.session(), flood, &buf));
+    try testing.expect(lp.datetime.milliTimestamp(.boot) - start < 1000);
+    {
+        const created = try b.command("Target.createTarget", "{\"url\":\"about:blank\"}", null);
+        defer created.deinit();
+        try testing.expect(created.value.object.get("result") != null);
+    }
+
+    // The browser closed A's socket: what it holds, then EOF.
+    var drain: [64 * 1024]u8 = undefined;
+    while (try posix.read(a.socket, &drain) != 0) {}
+}
