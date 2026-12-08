@@ -455,6 +455,33 @@ test "cdp.runtime: executionContextsCleared goes to each session that enabled Ru
     try testing.expectEqual(1 + primary_cleared, try countSentEvents(&ctx, "Runtime.executionContextsCleared", "SID-AUX"));
 }
 
+// The first navigation of a pristine about:blank keeps its frame and contexts
+// and registers them again with new ids. As in Chrome, a session that enables
+// Runtime afterwards hears of the page's contexts only, not of the ids they
+// had before: Playwright takes the last default context it hears of.
+test "cdp.runtime: a session that enables Runtime after a blank page's first navigation hears of its contexts once" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    try ctx.processMessage(.{ .id = 1, .method = "Target.setAutoAttach", .params = .{ .autoAttach = true, .waitForDebuggerOnStart = false } });
+    try ctx.processMessage(.{ .id = 2, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
+    const bc = &ctx.cdp().browser_context.?;
+    const target = try testing.firstTarget(bc);
+    const primary = try testing.arena_allocator.dupe(u8, testing.defaultSessionId(target));
+    try ctx.processMessage(.{ .id = 3, .method = "Runtime.enable", .sessionId = primary });
+    try ctx.processMessage(.{ .id = 4, .method = "Page.createIsolatedWorld", .sessionId = primary, .params = .{ .frameId = &target.target_id.?, .worldName = "utility" } });
+    try navigate(&ctx, target, 5, "?late");
+    // the session that saw the navigation was told the old ids are gone, once
+    try testing.expectEqual(1, try countSentEvents(&ctx, "Runtime.executionContextsCleared", primary));
+
+    _ = try bc.attachSession(target, ctx.client(), "SID-LATE", null);
+    try ctx.processMessage(.{ .id = 6, .method = "Runtime.enable", .sessionId = "SID-LATE" });
+    // the main world and the utility world
+    try testing.expectEqual(2, try countSentEvents(&ctx, "Runtime.executionContextCreated", "SID-LATE"));
+    const created = try lastSentEvent(&ctx, "Runtime.executionContextCreated", "SID-LATE");
+    try std.testing.expectEqualStrings("http://127.0.0.1:9582", created.get("context").?.object.get("origin").?.string);
+}
+
 // The params of the last `method` event the client received on `session_id`.
 fn lastSentEvent(ctx: *testing.TestContext, method: []const u8, session_id: []const u8) !std.json.ObjectMap {
     var last: ?std.json.ObjectMap = null;
