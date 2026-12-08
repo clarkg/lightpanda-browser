@@ -187,6 +187,9 @@ pub const Heartbeat = struct {
     // checker skips it.
     last_activity: std.atomic.Value(u64) = .init(0),
 
+    // When the outermost wait began. Worker thread only.
+    wait_start: u64 = 0,
+
     pub fn touch(self: *Heartbeat) void {
         self.last_activity.store(lp.datetime.milliTimestamp(.boot), .release);
     }
@@ -195,15 +198,26 @@ pub const Heartbeat = struct {
         self.last_activity.store(0, .release);
     }
 
-    // Entering a planned wait (e.g. network poll)
+    // Entering a planned wait (e.g. network poll). A wait can run inside JS
+    // (a sync XHR, a console message to a client's socket), so it doesn't
+    // touch: the JS before it still counts.
     pub fn enterWait(self: *Heartbeat) void {
-        self.touch();
+        if (self.wait_depth.load(.monotonic) == 0) {
+            self.wait_start = lp.datetime.milliTimestamp(.boot);
+        }
         _ = self.wait_depth.fetchAdd(1, .release);
     }
 
-    // Existing a planned wait
+    // Exiting a planned wait. The outermost one moves last_activity forward
+    // by its length, so only the JS around it counts.
     pub fn exitWait(self: *Heartbeat) void {
-        self.touch();
+        if (self.wait_depth.load(.monotonic) == 1) {
+            const last = self.last_activity.load(.monotonic);
+            if (last != 0) {
+                const now = lp.datetime.milliTimestamp(.boot);
+                self.last_activity.store(@min(now, last + (now - self.wait_start)), .release);
+            }
+        }
         _ = self.wait_depth.fetchSub(1, .release);
     }
 };
