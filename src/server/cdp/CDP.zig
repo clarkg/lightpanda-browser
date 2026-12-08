@@ -272,6 +272,8 @@ pub fn join(self: *CDP, link: *Link) bool {
         log.err(.cdp, "join", .{ .err = err });
         return false;
     };
+    // A client that can't take what it's sent leaves, and the others go on.
+    link.shared = true;
     return true;
 }
 

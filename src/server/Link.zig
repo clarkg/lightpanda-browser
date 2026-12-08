@@ -44,7 +44,7 @@ const ArenaAllocator = std.heap.ArenaAllocator;
 const Link = @This();
 
 // A send that hits WouldBlock waits at most this long for the peer to take
-// more bytes.
+// more bytes. A shared link's send gets it once, for the whole message.
 const SEND_TIMEOUT_MS = 5_000;
 
 // The loop reads as fast as it can. The worker _can_ be slow to process its
@@ -64,7 +64,14 @@ send_arena: ArenaAllocator,
 send_depth: u32,
 send_timeout_ms: i32,
 max_inbox_backlog: usize,
-peer_closed: bool,
+// Nothing more is sent: the peer went away, or a shared link's send failed.
+closed: bool,
+// The worker's: one of several clients of a shared browser (CDP.join). A send
+// to it has one deadline for the whole message, and a send that fails closes
+// it rather than failing the caller, whose work is often another client's.
+// The loop then sees the socket shut and pushes its .disconnect, and the
+// client leaves.
+shared: bool,
 
 // The loop's, set when it adds the link to its worker (Server.addLink): a
 // link the loop hands over has them before the worker pops its .link, and
@@ -108,7 +115,8 @@ pub fn init(
         .send_depth = 0,
         .send_timeout_ms = SEND_TIMEOUT_MS,
         .max_inbox_backlog = @as(usize, config.cdpMaxMessageSize()) * INBOX_BACKLOG_MESSAGES,
-        .peer_closed = false,
+        .closed = false,
+        .shared = false,
         .client = Inbox.no_client,
         .worker = undefined,
         .server_node = .{},
@@ -154,12 +162,26 @@ pub fn releaseSendArena(self: *Link) void {
 }
 
 pub fn send(self: *Link, data: []const u8) !void {
-    if (self.peer_closed) {
+    if (self.closed) {
         return;
     }
+    self.write(data) catch |err| {
+        if (!self.shared) {
+            return err;
+        }
+        lp.log.info(.app, "link send failed", .{ .err = err, .client = self.client });
+        self.closed = true;
+        // A partial frame may be out: nothing more can go on this socket.
+        sys_net.shutdown(self.socket, .both) catch {};
+    };
+}
 
+fn write(self: *Link, data: []const u8) !void {
     var pos: usize = 0;
     const socket = self.socket;
+    // A shared link's peer can't hold the worker, and every other client,
+    // for a wait per partial write.
+    const deadline: ?u64 = if (self.shared) lp.datetime.milliTimestamp(.boot) + @as(u64, @intCast(self.send_timeout_ms)) else null;
 
     while (pos < data.len) {
         const written = sys_net.write(socket, data[pos..]) catch |err| switch (err) {
@@ -175,8 +197,9 @@ pub fn send(self: *Link, data: []const u8) !void {
                 // then we'd need to allocate the message and hook that back into
                 // the main thread, so...we'll just pull until the we can write
                 // or we hit our send timeout
+                const wait_ms: i32 = if (deadline) |d| @intCast(d -| lp.datetime.milliTimestamp(.boot)) else self.send_timeout_ms;
                 var fds = [_]posix.pollfd{.{ .fd = socket, .events = posix.POLL.OUT, .revents = 0 }};
-                if ((try posix.poll(&fds, self.send_timeout_ms)) == 0) {
+                if (wait_ms == 0 or (try posix.poll(&fds, wait_ms)) == 0) {
                     return error.Timeout;
                 }
                 continue;
@@ -185,7 +208,7 @@ pub fn send(self: *Link, data: []const u8) !void {
             error.Interrupted => continue,
             error.BrokenPipe, error.ConnectionResetByPeer => {
                 lp.log.debug(.app, "link peer closed", .{ .err = err });
-                self.peer_closed = true;
+                self.closed = true;
                 return;
             },
             else => return err,
@@ -572,4 +595,56 @@ test "link: one link backing up the inbox leaves the others reading" {
 
     // and the flooding link reads its waiting frame
     try testing.expect((try flooding.readAvailable(1024)).pushed);
+}
+
+// A peer that reads, but too slowly: each partial write resets a per-poll
+// wait, so only a deadline for the whole message bounds the send.
+test "link: a shared link's send has one deadline per message, and failing closes the link" {
+    var pair: [2]posix.socket_t = undefined;
+    if (std.c.socketpair(posix.AF.LOCAL, posix.SOCK.STREAM, 0, &pair) != 0) {
+        return error.SocketPairFailed;
+    }
+    // pair[1] is the link's, closed by its deinit
+    defer sys_net.close(pair[0]);
+
+    const small = std.mem.toBytes(@as(c_int, 4096));
+    try posix.setsockopt(pair[0], posix.SOL.SOCKET, posix.SO.RCVBUF, &small);
+    try posix.setsockopt(pair[1], posix.SOL.SOCKET, posix.SO.SNDBUF, &small);
+    const nonblocking = @as(u32, @bitCast(posix.O{ .NONBLOCK = true }));
+    const flags = try sys_net.fcntl(pair[1], posix.F.GETFL, 0);
+    _ = try sys_net.fcntl(pair[1], posix.F.SETFL, flags | nonblocking);
+
+    var inbox: Inbox = .init(testing.allocator);
+    defer inbox.deinit();
+    var link: Link = undefined;
+    try link.init(testing.test_app, pair[1], .cdp, &inbox);
+    defer link.deinit();
+    link.shared = true;
+    link.send_timeout_ms = 200;
+
+    // 4 KB every 20 ms: 1 MB would take about 5 s.
+    const Reader = struct {
+        fn run(fd: posix.socket_t) void {
+            var buf: [4096]u8 = undefined;
+            while (true) {
+                const n = posix.read(fd, &buf) catch return;
+                if (n == 0) return;
+                lp.io.sleep(.fromMilliseconds(20), .awake) catch {};
+            }
+        }
+    };
+    const reader = try std.Thread.spawn(.{}, Reader.run, .{pair[0]});
+    defer reader.join();
+    // first, so the reader sees the end of the socket however the test ends
+    defer sys_net.shutdown(pair[1], .both) catch {};
+
+    const payload = try testing.allocator.alloc(u8, 1024 * 1024);
+    defer testing.allocator.free(payload);
+    @memset(payload, 'a');
+
+    const start = lp.datetime.milliTimestamp(.boot);
+    // The caller doesn't fail: the link does.
+    try link.send(payload);
+    try testing.expect(lp.datetime.milliTimestamp(.boot) - start < 1000);
+    try testing.expect(link.closed);
 }
