@@ -260,7 +260,7 @@ pub fn close(self: *Target) !void {
                 .reason = "Render process gone.",
             }, .{ .session_id = session.parent_id });
         }
-        try cdp.sendEvent("Target.targetDestroyed", .{ .targetId = target_id }, .{});
+        try cdp.sendDiscoveryEvent("Target.targetDestroyed", .{ .targetId = target_id });
     }
 }
 

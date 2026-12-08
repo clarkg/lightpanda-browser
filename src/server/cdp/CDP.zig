@@ -63,13 +63,9 @@ link: Link,
 browser: Browser,
 allocator: Allocator,
 
-// Target.setAutoAttach sent with no session. Each browser session has its
-// own (see browser_sessions).
+// Target.setAutoAttach and Target.setDiscoverTargets sent with no session.
+// Each browser session has its own (see browser_sessions).
 root_scope: Scope = .{},
-
-// Target.setDiscoverTargets: when true, page target changes are reported
-// via Target.targetInfoChanged.
-target_discover: bool = false,
 
 // The placeholder page target Target.setAutoAttach announces (see
 // dispatchStartupCommand). Once closed, it isn't announced again.
@@ -116,10 +112,30 @@ browser_context_arena: std.heap.ArenaAllocator,
 streams: @import("domains/io.zig").Streams,
 
 // What Chrome keeps per scope: the connection root, and each browser session.
-// A page session has no child targets here, so it has none.
+// A page session has no child targets here, so it has no auto-attach, but it
+// has its own discovery (see AttachedSession.discover).
 pub const Scope = struct {
     auto_attach: enum { disabled, running, waiting } = .disabled,
+    discover: bool = false,
 };
+
+// Sends a Target.targetCreated, targetDestroyed or targetInfoChanged to each
+// scope with discovery on, as Chrome does: the root, each browser session and
+// each page session that sent Target.setDiscoverTargets.
+pub fn sendDiscoveryEvent(self: *CDP, method: []const u8, params: anytype) !void {
+    var it = self.scopes();
+    while (it.next()) |scope| {
+        if (scope.scope.discover) {
+            try self.sendEvent(method, params, .{ .session_id = scope.id });
+        }
+    }
+    const bc = if (self.browser_context) |*bc| bc else return;
+    for (bc.attached_sessions.values()) |attached| {
+        if (attached.discover) {
+            try self.sendEvent(method, params, .{ .session_id = attached.id });
+        }
+    }
+}
 
 pub const ScopeRef = struct {
     // The browser session's id, null for the root.
@@ -506,6 +522,8 @@ pub const BrowserContext = struct {
         // Made by its parent scope's auto-attach (see Scope), not by
         // Target.attachToTarget.
         auto_attached: bool = false,
+        // Target.setDiscoverTargets sent on this session.
+        discover: bool = false,
         target: *Target,
         inspector_session: js.Inspector.Session,
         // The domains this session enabled. As in Chrome, a domain's events

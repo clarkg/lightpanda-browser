@@ -1316,6 +1316,7 @@ test "cdp.page: close detaches the target like Target.closeTarget" {
     var ctx = try testing.context();
     defer ctx.deinit();
 
+    try ctx.processMessage(.{ .id = 0, .method = "Target.setDiscoverTargets", .params = .{ .discover = true } });
     try ctx.processMessage(.{ .id = 1, .method = "Target.setAutoAttach", .params = .{ .autoAttach = true, .waitForDebuggerOnStart = false } });
     try ctx.processMessage(.{ .id = 2, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
     const bc = &ctx.cdp().browser_context.?;

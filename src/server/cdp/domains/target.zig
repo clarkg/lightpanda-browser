@@ -92,11 +92,10 @@ fn targetInfo(target: *const CDP.Target) ?TargetInfo {
 /// Clients such as Browser Use track a tab's URL and title only through this
 /// event, as Chrome sends it whenever either changes.
 pub fn sendTargetInfoChanged(target: *const CDP.Target, frame_id: u32) !void {
-    if (!target.cdp.target_discover) return;
     const main = target.mainFrame() orelse return;
     if (main._frame_id != frame_id) return;
     const info = targetInfo(target) orelse return;
-    try target.cdp.sendEvent("Target.targetInfoChanged", .{ .targetInfo = info }, .{});
+    try target.cdp.sendDiscoveryEvent("Target.targetInfoChanged", .{ .targetInfo = info });
 }
 
 fn getBrowserContexts(cmd: *CDP.Command) !void {
@@ -231,10 +230,7 @@ fn createTarget(cmd: *CDP.Command) !void {
     target.security_origin = "://";
     target.secure_context_type = "InsecureScheme";
 
-    // send targetCreated event
-    // TODO: should this only be sent when Target.setDiscoverTargets
-    // has been enabled?
-    try cmd.sendEvent("Target.targetCreated", .{
+    try cmd.cdp.sendDiscoveryEvent("Target.targetCreated", .{
         .targetInfo = TargetInfo{
             .attached = false,
             .targetId = target_id,
@@ -242,7 +238,7 @@ fn createTarget(cmd: *CDP.Command) !void {
             .browserContextId = bc.id,
             .url = "about:blank",
         },
-    }, .{});
+    });
 
     // Each scope with auto-attach on gets a session of its own. Only an
     // explicit blank page waits for the debugger.
@@ -379,7 +375,10 @@ pub fn closeStartupTarget(cmd: *CDP.Command, result: anytype) !void {
         .targetId = startup_target_id,
         .sessionId = "STARTUP",
     }, .{});
-    try cmd.sendEvent("Target.targetDestroyed", .{ .targetId = startup_target_id }, .{});
+    // The placeholder is the root's (see setAutoAttach).
+    if (cdp.root_scope.discover) {
+        try cmd.sendEvent("Target.targetDestroyed", .{ .targetId = startup_target_id }, .{});
+    }
 }
 
 fn getTargetInfo(cmd: *CDP.Command) !void {
@@ -497,7 +496,25 @@ fn setDiscoverTargets(cmd: *CDP.Command) !void {
         filter: ?[]const TargetFilter = null,
     })) orelse return error.InvalidParams;
 
-    cmd.cdp.target_discover = params.discover and filterIncludesPage(params.filter);
+    // Each scope has its own: the root, a browser session, or a page session.
+    const discover: *bool = if (commandScope(cmd)) |scope|
+        &scope.scope.discover
+    else if (cmd.attachedSession()) |attached|
+        &attached.discover
+    else
+        return cmd.sendResult(null, .{});
+    const was_on = discover.*;
+    discover.* = params.discover and filterIncludesPage(params.filter);
+
+    // As in Chrome, turning it on reports the existing pages to that scope.
+    if (discover.* and !was_on) {
+        if (cmd.browser_context) |bc| {
+            for (bc.targets.items) |target| {
+                const info = targetInfo(target) orelse continue;
+                try cmd.sendEvent("Target.targetCreated", .{ .targetInfo = info }, .{ .session_id = cmd.routing_session_id });
+            }
+        }
+    }
     return cmd.sendResult(null, .{});
 }
 
@@ -596,8 +613,9 @@ fn setAutoAttach(cmd: *CDP.Command) !void {
     try cmd.sendResult(null, .{});
 }
 
-// The scope a Target.setAutoAttach applies to: the root's with no session,
-// else the browser session's. Null for a page session.
+// The scope a Target.setAutoAttach or setDiscoverTargets applies to: the
+// root's with no session, else the browser session's. Null for a page
+// session.
 fn commandScope(cmd: *const CDP.Command) ?CDP.ScopeRef {
     const cdp = cmd.cdp;
     const session_id = cmd.routing_session_id orelse return .{ .id = null, .scope = &cdp.root_scope };
@@ -717,6 +735,7 @@ test "cdp.target: disposeBrowserContext detaches target sessions" {
     var ctx = try testing.context();
     defer ctx.deinit();
 
+    try ctx.processMessage(.{ .id = 0, .method = "Target.setDiscoverTargets", .params = .{ .discover = true } });
     try ctx.processMessage(.{ .id = 1, .method = "Target.setAutoAttach", .params = .{ .autoAttach = true, .waitForDebuggerOnStart = false } });
     try ctx.processMessage(.{ .id = 2, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
     const bc = &ctx.cdp().browser_context.?;
@@ -767,6 +786,7 @@ test "cdp.target: disposeBrowserContext destroys an unattached target" {
     var ctx = try testing.context();
     defer ctx.deinit();
 
+    try ctx.processMessage(.{ .id = 0, .method = "Target.setDiscoverTargets", .params = .{ .discover = true } });
     try ctx.processMessage(.{ .id = 1, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
     const bc = &ctx.cdp().browser_context.?;
     const target = try testing.firstTarget(bc);
@@ -776,30 +796,31 @@ test "cdp.target: disposeBrowserContext destroys an unattached target" {
     // An invalid context ID must leave the live target untouched.
     try ctx.processMessage(.{ .id = 2, .method = "Target.disposeBrowserContext", .params = .{ .browserContextId = "BID-UNKNOWN" } });
     try ctx.expectSentError(-32000, "Failed to find context with id BID-UNKNOWN", .{ .id = 2 });
-    try ctx.expectSentCount(3);
+    try ctx.expectSentCount(4);
     try testing.expectEqual(&target_id, target.target_id.?);
 
     try ctx.processMessage(.{ .id = 3, .method = "Target.disposeBrowserContext", .params = .{ .browserContextId = context_id } });
-    try ctx.expectSentEvent("Target.targetDestroyed", .{ .targetId = target_id }, .{ .index = 3 });
-    try ctx.expectSentResult(null, .{ .id = 3, .index = 4 });
-    try ctx.expectSentCount(5);
+    try ctx.expectSentEvent("Target.targetDestroyed", .{ .targetId = target_id }, .{ .index = 4 });
+    try ctx.expectSentResult(null, .{ .id = 3, .index = 5 });
+    try ctx.expectSentCount(6);
 }
 
 test "cdp.target: disposeBrowserContext after closeTarget does not repeat events" {
     var ctx = try testing.context();
     defer ctx.deinit();
 
+    try ctx.processMessage(.{ .id = 0, .method = "Target.setDiscoverTargets", .params = .{ .discover = true } });
     try ctx.processMessage(.{ .id = 1, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
     const bc = &ctx.cdp().browser_context.?;
     const target_id = (try testing.firstTarget(bc)).target_id.?;
     const context_id = try testing.arena_allocator.dupe(u8, bc.id);
 
     try ctx.processMessage(.{ .id = 2, .method = "Target.closeTarget", .params = .{ .targetId = target_id } });
-    try ctx.expectSentEvent("Target.targetDestroyed", .{ .targetId = target_id }, .{ .index = 3 });
-    try ctx.expectSentCount(4);
-    try ctx.processMessage(.{ .id = 3, .method = "Target.disposeBrowserContext", .params = .{ .browserContextId = context_id } });
-    try ctx.expectSentResult(null, .{ .id = 3, .index = 4 });
+    try ctx.expectSentEvent("Target.targetDestroyed", .{ .targetId = target_id }, .{ .index = 4 });
     try ctx.expectSentCount(5);
+    try ctx.processMessage(.{ .id = 3, .method = "Target.disposeBrowserContext", .params = .{ .browserContextId = context_id } });
+    try ctx.expectSentResult(null, .{ .id = 3, .index = 5 });
+    try ctx.expectSentCount(6);
 }
 
 // Issue #2472: CDP target IDs (`FID-{d:0>10}`) must stay unique for the
@@ -847,6 +868,7 @@ test "cdp.target: createTarget" {
     {
         var ctx = try testing.context();
         defer ctx.deinit();
+        try ctx.processMessage(.{ .id = 0, .method = "Target.setDiscoverTargets", .params = .{ .discover = true } });
         try ctx.processMessage(.{ .id = 10, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
 
         // should create a browser context
@@ -858,6 +880,7 @@ test "cdp.target: createTarget" {
         var ctx = try testing.context();
         defer ctx.deinit();
         // active auto attach to get the Target.attachedToTarget event.
+        try ctx.processMessage(.{ .id = 0, .method = "Target.setDiscoverTargets", .params = .{ .discover = true } });
         try ctx.processMessage(.{ .id = 9, .method = "Target.setAutoAttach", .params = .{ .autoAttach = true, .waitForDebuggerOnStart = false } });
         try ctx.processMessage(.{ .id = 10, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
 
@@ -871,6 +894,7 @@ test "cdp.target: createTarget" {
     var ctx = try testing.context();
     defer ctx.deinit();
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-9" });
+    try ctx.processMessage(.{ .id = 0, .method = "Target.setDiscoverTargets", .params = .{ .discover = true } });
     {
         try ctx.processMessage(.{ .id = 10, .method = "Target.createTarget", .params = .{ .browserContextId = "BID-8" } });
         try ctx.expectSentError(-31998, "UnknownBrowserContextId", .{ .id = 10 });
@@ -1563,6 +1587,7 @@ test "cdp.target: startup wait resumes one target twice and closes another queue
     var ctx = try testing.context();
     defer ctx.deinit();
     const a = try createWaitingTarget(&ctx);
+    try ctx.processMessage(.{ .id = 19, .method = "Target.setDiscoverTargets", .params = .{ .discover = true } });
     try ctx.processMessage(.{ .id = 20, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
     const b = ctx.cdp().browser_context.?.targets.items[1];
     try ctx.processMessage(.{ .id = 21, .method = "Network.enable", .sessionId = b.session_id.? });
@@ -2152,6 +2177,7 @@ test "cdp.target: closing a target keeps the others" {
     var ctx = try testing.context();
     defer ctx.deinit();
 
+    try ctx.processMessage(.{ .id = 0, .method = "Target.setDiscoverTargets", .params = .{ .discover = true } });
     const targets = try createTargets(&ctx, 2);
     const a = targets[0];
     const b = targets[1];
@@ -2249,13 +2275,13 @@ test "cdp.target: closeTarget closes the STARTUP placeholder" {
     try ctx.processMessage(.{ .id = 3, .method = "Target.closeTarget", .params = .{ .targetId = "TID-STARTUP" } });
     try ctx.expectSentResult(.{ .success = true }, .{ .id = 3, .index = 3 });
     try ctx.expectSentEvent("Target.detachedFromTarget", .{ .targetId = "TID-STARTUP", .sessionId = "STARTUP" }, .{ .index = 4 });
-    try ctx.expectSentEvent("Target.targetDestroyed", .{ .targetId = "TID-STARTUP" }, .{ .index = 5 });
-    try ctx.expectSentCount(6);
+    // Playwright has discovery off, so it hears of no targetDestroyed.
+    try ctx.expectSentCount(5);
 
     // Closed for good: not announced again, not closed twice.
     try ctx.processMessage(.{ .id = 4, .method = "Target.setAutoAttach", .params = .{ .autoAttach = true, .waitForDebuggerOnStart = false } });
-    try ctx.expectSentResult(null, .{ .id = 4, .index = 6 });
-    try ctx.expectSentCount(7);
+    try ctx.expectSentResult(null, .{ .id = 4, .index = 5 });
+    try ctx.expectSentCount(6);
     try ctx.processMessage(.{ .id = 5, .method = "Target.closeTarget", .params = .{ .targetId = "TID-STARTUP" } });
     try ctx.expectSentError(-31998, "BrowserContextNotLoaded", .{ .id = 5 });
 
@@ -2268,14 +2294,16 @@ test "cdp.target: Page.close on the STARTUP session closes the placeholder" {
     var ctx = try testing.context();
     defer ctx.deinit();
 
+    // With discovery on, as Puppeteer has it, the close also sends targetDestroyed.
+    try ctx.processMessage(.{ .id = 0, .method = "Target.setDiscoverTargets", .params = .{ .discover = true } });
     try ctx.processMessage(.{ .id = 1, .method = "Target.setAutoAttach", .params = .{ .autoAttach = true, .waitForDebuggerOnStart = false } });
-    try ctx.expectSentCount(2);
+    try ctx.expectSentCount(3);
 
     try ctx.processMessage(.{ .id = 2, .method = "Page.close", .sessionId = "STARTUP" });
-    try ctx.expectSentResult(null, .{ .id = 2, .index = 2, .session_id = "STARTUP" });
-    try ctx.expectSentEvent("Target.detachedFromTarget", .{ .targetId = "TID-STARTUP", .sessionId = "STARTUP" }, .{ .index = 3 });
-    try ctx.expectSentEvent("Target.targetDestroyed", .{ .targetId = "TID-STARTUP" }, .{ .index = 4 });
-    try ctx.expectSentCount(5);
+    try ctx.expectSentResult(null, .{ .id = 2, .index = 3, .session_id = "STARTUP" });
+    try ctx.expectSentEvent("Target.detachedFromTarget", .{ .targetId = "TID-STARTUP", .sessionId = "STARTUP" }, .{ .index = 4 });
+    try ctx.expectSentEvent("Target.targetDestroyed", .{ .targetId = "TID-STARTUP" }, .{ .index = 5 });
+    try ctx.expectSentCount(6);
 
     try ctx.processMessage(.{ .id = 3, .method = "Page.close", .sessionId = "STARTUP" });
     try ctx.expectSentError(-31999, "TargetNotLoaded", .{ .id = 3 });
