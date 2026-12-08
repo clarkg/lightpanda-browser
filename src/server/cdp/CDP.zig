@@ -305,22 +305,33 @@ pub fn disconnect(self: *CDP, id: Client.Id) bool {
     }
 }
 
+// The commands that close a page.
+const Teardown = enum { @"Target.closeTarget", @"Page.close", @"Target.disposeBrowserContext" };
+
 // Worker thread. Whether `msg`, queued during sync wait `wait`, ends it. A
 // client's close or disconnect doesn't: its leave runs inside the wait (leave)
-// and hands on what it paused. A teardown ends it only when a live client
-// sends it and it closes a page that waits, in `wait` or a wait around it:
-// whose script or parser is on the stack, or a Worker's or a removed frame's
-// of that page. Closing another page waits for the
-// wait to end. Chrome closes that page at once (measured, Chrome 158), but
-// here no page can go while another's script runs.
+// and hands on what it paused. A teardown ends it only when dispatch will run
+// it and it closes a page that waits, in `wait` or a wait around it: whose
+// script or parser is on the stack, or a Worker's or a removed frame's of that
+// page. Closing another page waits for the wait to end. Chrome closes that
+// page at once (measured, Chrome 158), but here no page can go while
+// another's script runs.
 pub fn interruptsSyncWait(self: *CDP, msg: *const Inbox.Message, wait: *const HttpClient.SyncWait) bool {
     const input = switch (msg.payload) {
         .quit => return true,
         .cdp => |*c| &c.input,
         else => return false,
     };
+    const teardown = std.meta.stringToEnum(Teardown, input.method) orelse return false;
     const client = self.liveClient(msg.client) orelse return false;
     const bc = &(self.browser_context orelse return false);
+    // As dispatchParsed resolves the session: another client's, an unknown
+    // or a detached one is refused, and STARTUP closes no page.
+    if (input.sessionId) |session_id| {
+        if (std.mem.eql(u8, session_id, "STARTUP") or !client.ownsSession(session_id)) {
+            return false;
+        }
+    }
 
     const Params = struct { targetId: ?[]const u8 = null, browserContextId: ?[]const u8 = null };
     var buf: [1024]u8 = undefined;
@@ -329,18 +340,15 @@ pub fn interruptsSyncWait(self: *CDP, msg: *const Inbox.Message, wait: *const Ht
         .ignore_unknown_fields = true,
     }) catch return false else .{};
 
-    const target = if (std.mem.eql(u8, input.method, "Target.disposeBrowserContext"))
+    const target = switch (teardown) {
         // it closes every page
-        return optionalEql(params.browserContextId, bc.id)
-    else if (std.mem.eql(u8, input.method, "Target.closeTarget"))
-        bc.findTarget(params.targetId orelse return false) orelse return false
-    else if (std.mem.eql(u8, input.method, "Page.close"))
-        // as Command.target resolves it
-        if (input.sessionId) |session_id|
+        .@"Target.disposeBrowserContext" => return optionalEql(params.browserContextId, bc.id),
+        .@"Target.closeTarget" => bc.findTarget(params.targetId orelse return false) orelse return false,
+        // as Command.target resolves it; on a browser session it's refused
+        .@"Page.close" => if (input.sessionId) |session_id|
             (bc.findSession(client, session_id) orelse return false).target
-        else if (bc.targets.items.len > 0) bc.targets.items[0] else return false
-    else
-        return false;
+        else if (bc.targets.items.len > 0) bc.targets.items[0] else return false,
+    };
 
     var it: ?*const HttpClient.SyncWait = wait;
     while (it) |w| : (it = w.outer) {
@@ -1579,6 +1587,13 @@ pub const Command = struct {
             }
         }
         return if (bc.targets.items.len > 0) bc.targets.items[0] else error.TargetNotLoaded;
+    }
+
+    // Sent on one of its client's browser sessions, which have no page
+    // domain: Chrome answers a page command there with -32601.
+    pub fn onBrowserSession(self: *const Command) bool {
+        const session_id = self.routing_session_id orelse return false;
+        return self.client.findBrowserSession(session_id) != null;
     }
 
     // The page session the command was sent through, else its client's

@@ -275,6 +275,10 @@ fn removeScriptToEvaluateOnNewDocument(cmd: *CDP.Command) !void {
 }
 
 fn close(cmd: *CDP.Command) !void {
+    // As in Chrome, a browser session has no Page domain, so nothing closes.
+    if (cmd.onBrowserSession()) {
+        return error.UnknownMethod;
+    }
     const target = try cmd.target();
 
     if (target.target_id == null) {
@@ -407,10 +411,8 @@ fn navigate(cmd: *CDP.Command) !void {
 // attached later. A target with no session answers SessionIdNotLoaded. As in
 // Chrome, a browser session has no Page domain, so nothing navigates.
 fn replySessionId(cmd: *const CDP.Command, target: *const CDP.Target) ![]const u8 {
-    if (cmd.routing_session_id) |session_id| {
-        if (cmd.client.findBrowserSession(session_id) != null) {
-            return error.UnknownMethod;
-        }
+    if (cmd.onBrowserSession()) {
+        return error.UnknownMethod;
     }
     const oldest = target.bc.defaultSession(target, cmd.client) orelse return error.SessionIdNotLoaded;
     return cmd.routing_session_id orelse oldest.id.slice();
