@@ -1959,3 +1959,38 @@ test "cdp: --cookie-jar saves on dispose and --cookie loads it back" {
     var it = jar.iterator();
     try testing.expectEqualSlices(u8, "abc", it.next().?.value);
 }
+
+test "cdp: an init that runs out of memory before the browser frees what it took" {
+    // A copy whose allocator fails: init only reads app.allocator, and the
+    // link app.config and app.arena_pool, before the browser's own init.
+    var app = testing.base.test_app.*;
+
+    // The allocations before the browser's: the link's, then the client
+    // map's and the client's.
+    const before_browser = blk: {
+        var counter = std.testing.FailingAllocator.init(testing.allocator, .{});
+        app.allocator = counter.allocator();
+        var pair: [2]posix.socket_t = undefined;
+        try testing.expectEqual(0, std.c.socketpair(posix.AF.LOCAL, posix.SOCK.STREAM, 0, &pair));
+        defer _ = std.c.close(pair[1]);
+        var inbox: Inbox = .init(testing.allocator);
+        defer inbox.deinit();
+        const link = try Link.create(&app, pair[0], .cdp, &inbox);
+        link.destroy();
+        break :blk counter.allocations + 2;
+    };
+
+    for (0..before_browser) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+        app.allocator = failing.allocator();
+        var pair: [2]posix.socket_t = undefined;
+        try testing.expectEqual(0, std.c.socketpair(posix.AF.LOCAL, posix.SOCK.STREAM, 0, &pair));
+        defer _ = std.c.close(pair[1]);
+        var inbox: Inbox = .init(testing.allocator);
+        defer inbox.deinit();
+
+        var cdp: CDP = undefined;
+        try testing.expectError(error.OutOfMemory, cdp.init(&app, pair[0], &inbox));
+        try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+    }
+}
