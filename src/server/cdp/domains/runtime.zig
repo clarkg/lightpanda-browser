@@ -53,10 +53,16 @@ pub fn processMessage(cmd: *CDP.Command) !void {
     }, cmd.input.action) orelse return error.UnknownMethod;
 
     switch (action) {
+        // As in Chrome, a resume releases only the debugger wait of the
+        // session it is sent on. Through any other session, or none, it
+        // releases nothing.
         .runIfWaitingForDebugger => {
-            if (cmd.routing_session_id != null) {
-                const target = try cmd.target();
-                if (target.mainPage()) |page| page.startup = .running;
+            if (cmd.routing_session_id) |session_id| {
+                if (cmd.browser_context) |bc| {
+                    if (bc.attached_sessions.get(session_id)) |attached| {
+                        attached.target.releaseDebuggerWaits(.{ .session = attached.id });
+                    }
+                }
             }
             return cmd.sendResult(null, .{});
         },

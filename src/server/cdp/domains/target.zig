@@ -244,12 +244,12 @@ fn createTarget(cmd: *CDP.Command) !void {
         },
     }, .{});
 
-    // attach to the target only if auto attach is set.
-    if (cmd.cdp.target_auto_attach != .disabled) {
-        if (cmd.cdp.target_auto_attach == .waiting and URL.isAboutBlank(params.url)) {
-            frame.page.startup = .waiting_for_debugger;
-        }
-        try doAttachtoTarget(cmd, target);
+    // Each scope with auto-attach on gets a session of its own. Only an
+    // explicit blank page waits for the debugger.
+    var scopes = cmd.cdp.scopes();
+    while (scopes.next()) |scope| {
+        if (scope.scope.auto_attach == .disabled) continue;
+        try autoAttach(cmd.cdp, bc, target, scope.id, scope.scope.auto_attach == .waiting and URL.isAboutBlank(params.url));
     }
 
     if (URL.isAboutBlank(params.url) == false) {
@@ -295,8 +295,12 @@ fn attachToTarget(cmd: *CDP.Command) !void {
     // browser session while the page session is live — get a distinct
     // auxiliary session so they don't collide with the primary one.
     if (target.session_id == null) {
-        try doAttachtoTarget(cmd, target);
-        return cmd.sendResult(.{ .sessionId = target.session_id }, .{});
+        const attached = try target.attachPrimarySession(cmd.cdp.session_id_gen.next());
+        try cmd.sendEvent("Target.attachedToTarget", AttachToTarget{
+            .sessionId = attached.id,
+            .targetInfo = targetInfo(target).?,
+        }, .{});
+        return cmd.sendResult(.{ .sessionId = attached.id }, .{});
     }
 
     // attachedToTarget is sent to the parent session. Use the message's own
@@ -313,7 +317,6 @@ fn attachToTarget(cmd: *CDP.Command) !void {
     try cmd.sendEvent("Target.attachedToTarget", AttachToTarget{
         .sessionId = session.id,
         .targetInfo = targetInfo(target).?,
-        .waitingForDebugger = if (target.mainPage()) |page| page.startup == .waiting_for_debugger else false,
     }, .{ .session_id = parent_id });
 
     return cmd.sendResult(.{ .sessionId = session.id }, .{});
@@ -325,7 +328,7 @@ fn attachToBrowserTarget(cmd: *CDP.Command) !void {
     // sessions are independent from page-target sessions and can be created
     // before a browser context exists.
     const session_id = try cdp.browser_session_arena.allocator().dupe(u8, cdp.browser_session_id_gen.next());
-    try cdp.browser_sessions.put(cdp.allocator, session_id, {});
+    try cdp.browser_sessions.put(cdp.allocator, session_id, .{});
 
     try cmd.sendEvent("Target.attachedToTarget", AttachToTarget{
         .sessionId = session_id,
@@ -436,11 +439,17 @@ fn detachFromTarget(cmd: *CDP.Command) !void {
     };
     const params = (try cmd.params(Params)) orelse Params{};
 
-    // A browser session detaches alone: the other sessions keep working.
+    // A browser session's detach ends its scope. The other browser sessions
+    // and the root keep theirs.
     if (params.sessionId) |session_id| {
-        if (cmd.cdp.browser_sessions.swapRemove(session_id)) {
+        if (cmd.cdp.browser_sessions.getIndex(session_id)) |i| {
+            const scope_id = cmd.cdp.browser_sessions.keys()[i];
+            cmd.cdp.browser_sessions.orderedRemoveAt(i);
+            if (cmd.browser_context) |bc| {
+                bc.endScope(scope_id);
+            }
             try cmd.sendEvent("Target.detachedFromTarget", .{
-                .sessionId = session_id,
+                .sessionId = scope_id,
             }, .{});
             return cmd.sendResult(null, .{});
         }
@@ -523,51 +532,34 @@ fn setAutoAttach(cmd: *CDP.Command) !void {
     // workers), which aren't targets here. Only the browser-level call
     // decides whether new pages are auto-attached: chromedp sends it on its
     // first tab, then attaches each new tab itself.
-    if (cmd.routing_session_id) |session_id| {
-        if (cmd.browser_context) |bc| {
-            if (bc.attached_sessions.contains(session_id)) {
-                return cmd.sendResult(null, .{});
-            }
-        }
-    }
+    const scope = commandScope(cmd) orelse return cmd.sendResult(null, .{});
 
-    cmd.cdp.target_auto_attach = if (!params.autoAttach)
+    // A filter that excludes pages only stops the wait: Puppeteer's startup
+    // filter must still get new pages.
+    scope.scope.auto_attach = if (!params.autoAttach)
         .disabled
     else if (params.waitForDebuggerOnStart and filterIncludesPage(params.filter))
         .waiting
     else
         .running;
 
-    if (cmd.cdp.target_auto_attach == .disabled) {
-        // detach from all currently attached targets.
-        if (cmd.browser_context) |bc| {
-            for (bc.targets.items) |target| {
-                if (target.mainPage()) |page| page.startup = .running;
-                const session_id = target.session_id orelse continue;
-                try cmd.sendEvent("Target.detachedFromTarget", .{
-                    .sessionId = session_id,
-                }, .{});
-                _ = bc.detachSession(session_id);
-            }
-        }
-        try cmd.sendResult(null, .{});
-        return;
-    }
-
-    // autoAttach is set to true, we must attach to all existing targets.
     if (cmd.browser_context) |bc| {
+        if (scope.scope.auto_attach == .disabled) {
+            try bc.stopAutoAttach(scope.id);
+            return cmd.sendResult(null, .{});
+        }
+        // As in Chrome, each existing page this scope has no automatic
+        // session on is attached, without a wait.
         for (bc.targets.items) |target| {
-            if (target.target_id != null) {
-                continue;
-            }
-            if (target.mainFrame()) |frame| {
+            if (target.target_id == null) {
+                const frame = target.mainFrame() orelse continue;
                 // the target_id == the frame_id of the "root" frame
                 target.target_id = id.toFrameId(frame._frame_id);
-                try doAttachtoTarget(cmd, target);
             }
+            if (bc.autoAttachedSession(target, scope.id) != null) continue;
+            try autoAttach(cmd.cdp, bc, target, scope.id, false);
         }
-        try cmd.sendResult(null, .{});
-        return;
+        return cmd.sendResult(null, .{});
     }
 
     // This is a hack. Puppeteer, and probably others, expect the Browser to
@@ -579,12 +571,15 @@ fn setAutoAttach(cmd: *CDP.Command) !void {
     // This hack requires the main cdp dispatch handler to special case
     // messages from this "STARTUP" session.
     //
+    // The placeholder stands for the root's first tab: a browser session
+    // isn't told about it, so the root's STARTUP session is the only one.
+    //
     // A client that excluded page targets from auto-attach
     // (puppeteer does) must not hear about this placeholder:
     // navigating it would land on the page-less STARTUP session.
     //
     // Once the client closed the placeholder, it stays closed.
-    if (filterIncludesPage(params.filter) and cmd.cdp.startup_target != .closed) {
+    if (scope.id == null and scope.scope.auto_attach != .disabled and filterIncludesPage(params.filter) and cmd.cdp.startup_target != .closed) {
         cmd.cdp.startup_target = .attached;
         try cmd.sendEvent("Target.attachedToTarget", AttachToTarget{
             .sessionId = "STARTUP",
@@ -601,18 +596,32 @@ fn setAutoAttach(cmd: *CDP.Command) !void {
     try cmd.sendResult(null, .{});
 }
 
-fn doAttachtoTarget(cmd: *CDP.Command, target: *CDP.Target) !void {
-    const parent_id = target.session_id;
+// The scope a Target.setAutoAttach applies to: the root's with no session,
+// else the browser session's. Null for a page session.
+fn commandScope(cmd: *const CDP.Command) ?CDP.ScopeRef {
+    const cdp = cmd.cdp;
+    const session_id = cmd.routing_session_id orelse return .{ .id = null, .scope = &cdp.root_scope };
+    const i = cdp.browser_sessions.getIndex(session_id) orelse return null;
+    return .{ .id = cdp.browser_sessions.keys()[i], .scope = &cdp.browser_sessions.values()[i] };
+}
 
+// Attaches `target` with a session of `scope_id`'s own, and reports it on
+// that scope. With `wait`, the page's first navigation waits until that
+// session resumes it.
+fn autoAttach(cdp: *CDP, bc: *CDP.BrowserContext, target: *CDP.Target, scope_id: ?[]const u8, wait: bool) !void {
+    const attached = try bc.attachSession(target, cdp.session_id_gen.next(), scope_id);
+    attached.auto_attached = true;
     if (target.session_id == null) {
-        _ = try target.attachPrimarySession(cmd.cdp.session_id_gen.next());
+        target.session_id = attached.id;
     }
-
-    try cmd.sendEvent("Target.attachedToTarget", AttachToTarget{
-        .sessionId = target.session_id.?,
+    if (wait) {
+        try target.addDebuggerWait(attached);
+    }
+    try cdp.sendEvent("Target.attachedToTarget", AttachToTarget{
+        .sessionId = attached.id,
         .targetInfo = targetInfo(target).?,
-        .waitingForDebugger = if (target.mainPage()) |page| page.startup == .waiting_for_debugger else false,
-    }, .{ .session_id = parent_id });
+        .waitingForDebugger = wait,
+    }, .{ .session_id = scope_id });
 }
 
 const AttachToTarget = struct {
@@ -1601,7 +1610,8 @@ test "cdp.target: startup wait replaces navigation and keeps its command session
         .expression = "location.assign('" ++ startup_url ++ "?ignored'); 'setup works'",
     } });
     try ctx.expectSentResult(.{ .result = .{ .value = "setup works" } }, .{ .id = 23 });
-    try ctx.processMessage(.{ .id = 24, .method = "Runtime.runIfWaitingForDebugger", .sessionId = aux });
+    // Only the waiting attachment's own session resumes the page.
+    try ctx.processMessage(.{ .id = 24, .method = "Runtime.runIfWaitingForDebugger", .sessionId = primary });
     var runner = target.session.runner(.{});
     try runner.waitForFrame(target.frame_id.?, 2000, .{ .until = .done });
     try ctx.expectSentResult(.{ .frameId = &target.target_id.? }, .{ .id = 22, .session_id = aux });
@@ -1623,7 +1633,9 @@ test "cdp.target: startup wait keeps an auxiliary command after primary detach" 
     try ctx.processMessage(.{ .id = 21, .method = "Page.addScriptToEvaluateOnNewDocument", .sessionId = aux, .params = .{ .source = "globalThis.startupConfigured = true" } });
     try ctx.processMessage(.{ .id = 22, .method = "Page.navigate", .sessionId = aux, .params = .{ .url = startup_url } });
     try ctx.processMessage(.{ .id = 23, .method = "Target.detachFromTarget", .params = .{ .sessionId = primary } });
-    try ctx.processMessage(.{ .id = 24, .method = "Runtime.runIfWaitingForDebugger", .sessionId = aux });
+    // The detached waiting session can't resume the page, and the auxiliary
+    // one has no wait to release. The root turning auto-attach off does.
+    try ctx.processMessage(.{ .id = 24, .method = "Target.setAutoAttach", .params = .{ .autoAttach = false, .waitForDebuggerOnStart = false } });
     var runner = target.session.runner(.{});
     try runner.waitForFrame(target.frame_id.?, 2000, .{ .until = .done });
     try ctx.expectSentResult(.{ .frameId = &target.target_id.? }, .{ .id = 22, .session_id = aux });
@@ -2094,7 +2106,7 @@ test "cdp.target: setAutoAttach on a page session doesn't attach new pages" {
 
     try ctx.processMessage(.{ .id = 3, .method = "Target.setAutoAttach", .sessionId = first_session_id, .params = .{ .autoAttach = true, .waitForDebuggerOnStart = false, .flatten = true } });
     try ctx.expectSentResult(null, .{ .id = 3, .session_id = first_session_id });
-    try testing.expectEqual(.disabled, ctx.cdp().target_auto_attach);
+    try testing.expectEqual(.disabled, ctx.cdp().root_scope.auto_attach);
 
     try ctx.processMessage(.{ .id = 4, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
     const second = bc.targets.items[1];

@@ -1789,7 +1789,7 @@ fn allowDuringSyncWait(msg: *Inbox.Message) bool {
 // Fetch.disable, or a detach. Playwright's CDPSession.detach() first sends
 // Runtime.runIfWaitingForDebugger and waits for its answer. They free nothing
 // here: a session's end frees it only from CDP.reap, and
-// runIfWaitingForDebugger only answers.
+// runIfWaitingForDebugger only releases its session's debugger wait.
 fn isSessionRelease(method: []const u8) bool {
     return std.mem.eql(u8, method, "Fetch.disable") or
         std.mem.eql(u8, method, "Target.detachFromTarget") or

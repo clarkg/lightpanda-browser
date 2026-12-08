@@ -116,6 +116,13 @@ group_id: js.Inspector.GroupId,
 // BrowserContext's `attached_sessions`.
 session_id: ?[]const u8 = null,
 
+// The auto-attached sessions that reported waitingForDebugger: true and
+// have not resumed. While any is left, the page's first navigation waits
+// (see Page.startup). As in Chrome, an entry outlives its session's detach:
+// only a resume through that session, its scope turning auto-attach off or
+// ending, or the target's close removes it.
+debugger_waits: std.ArrayList(DebuggerWait) = .empty,
+
 // Lives as long as the target.
 arena: std.heap.ArenaAllocator,
 
@@ -204,6 +211,7 @@ pub fn deinit(self: *Target) void {
     self.bc.notification.unregisterAll(self);
     self.clearCapturedResponses();
 
+    self.debugger_waits.deinit(allocator);
     self.node_registry.deinit();
     self.node_search_list.deinit();
     self.frame_arena.deinit();
@@ -672,6 +680,47 @@ pub fn webmcpDisable(self: *Target, attached: *AttachedSession) void {
     const notification = self.bc.notification;
     notification.unregister(.model_context_tool_added, self);
     notification.unregister(.model_context_tool_removed, self);
+}
+
+pub const DebuggerWait = struct {
+    session_id: []const u8,
+    // The scope that auto-attached the session: a browser session's id, or
+    // null for the root.
+    scope_id: ?[]const u8,
+
+    pub const Match = union(enum) {
+        session: []const u8,
+        scope: ?[]const u8,
+    };
+
+    fn matches(self: DebuggerWait, match: Match) bool {
+        return switch (match) {
+            .session => |id| std.mem.eql(u8, self.session_id, id),
+            .scope => |id| CDP.optionalEql(self.scope_id, id),
+        };
+    }
+};
+
+// `attached` reported waitingForDebugger: true. The page's first navigation
+// waits until it resumes.
+pub fn addDebuggerWait(self: *Target, attached: *const AttachedSession) !void {
+    try self.debugger_waits.append(self.cdp.allocator, .{ .session_id = attached.id, .scope_id = attached.parent_id });
+    if (self.mainPage()) |page| page.startup = .waiting_for_debugger;
+}
+
+// The page runs once no wait is left.
+pub fn releaseDebuggerWaits(self: *Target, match: DebuggerWait.Match) void {
+    var i: usize = 0;
+    while (i < self.debugger_waits.items.len) {
+        if (self.debugger_waits.items[i].matches(match)) {
+            _ = self.debugger_waits.orderedRemove(i);
+        } else {
+            i += 1;
+        }
+    }
+    if (self.debugger_waits.items.len == 0) {
+        if (self.mainPage()) |page| page.startup = .running;
+    }
 }
 
 /// The first session attached to the target.

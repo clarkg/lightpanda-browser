@@ -63,8 +63,9 @@ link: Link,
 browser: Browser,
 allocator: Allocator,
 
-// Browser-level attachment policy for newly created page targets.
-target_auto_attach: enum { disabled, running, waiting } = .disabled,
+// Target.setAutoAttach sent with no session. Each browser session has its
+// own (see browser_sessions).
+root_scope: Scope = .{},
 
 // Target.setDiscoverTargets: when true, page target changes are reported
 // via Target.targetInfoChanged.
@@ -78,10 +79,11 @@ session_id_gen: SessionIdGen = .{},
 browser_session_id_gen: BrowserSessionIdGen = .{},
 browser_context_id_gen: BrowserContextIdGen = .{},
 
-// Sessions from Target.attachToBrowserTarget, one per call. Distinct from
-// the page sessions (BrowserContext.attached_sessions) as they target the
-// browser itself and outlive any browser context.
-browser_sessions: std.StringArrayHashMapUnmanaged(void) = .empty,
+// Sessions from Target.attachToBrowserTarget, one per call, in attach order,
+// each with its own scope. Distinct from the page sessions
+// (BrowserContext.attached_sessions) as they target the browser itself and
+// outlive any browser context.
+browser_sessions: std.StringArrayHashMapUnmanaged(Scope) = .empty,
 
 // Owns the browser session ids until the connection closes: page sessions
 // attached through a browser session, and the download events it asked for,
@@ -112,6 +114,36 @@ browser_context_arena: std.heap.ArenaAllocator,
 
 // Files handed out as IO stream handles (Page.printToPDF ReturnAsStream).
 streams: @import("domains/io.zig").Streams,
+
+// What Chrome keeps per scope: the connection root, and each browser session.
+// A page session has no child targets here, so it has none.
+pub const Scope = struct {
+    auto_attach: enum { disabled, running, waiting } = .disabled,
+};
+
+pub const ScopeRef = struct {
+    // The browser session's id, null for the root.
+    id: ?[]const u8,
+    scope: *Scope,
+};
+
+// The root, then each browser session in attach order.
+pub fn scopes(self: *CDP) ScopeIterator {
+    return .{ .cdp = self };
+}
+
+pub const ScopeIterator = struct {
+    cdp: *CDP,
+    index: usize = 0,
+
+    pub fn next(self: *ScopeIterator) ?ScopeRef {
+        const i = self.index;
+        if (i > self.cdp.browser_sessions.count()) return null;
+        self.index += 1;
+        if (i == 0) return .{ .id = null, .scope = &self.cdp.root_scope };
+        return .{ .id = self.cdp.browser_sessions.keys()[i - 1], .scope = &self.cdp.browser_sessions.values()[i - 1] };
+    }
+};
 
 pub fn init(self: *CDP, app: *App, socket: posix.socket_t, inbox: *Inbox) !void {
     const allocator = app.allocator;
@@ -468,7 +500,12 @@ pub const BrowserContext = struct {
     // and a session only gets the inspector events it enabled.
     pub const AttachedSession = struct {
         id: []const u8,
+        // The session its Target.attachedToTarget was sent on: a browser
+        // session, a page session, or null for the root.
         parent_id: ?[]const u8,
+        // Made by its parent scope's auto-attach (see Scope), not by
+        // Target.attachToTarget.
+        auto_attached: bool = false,
         target: *Target,
         inspector_session: js.Inspector.Session,
         // The domains this session enabled. As in Chrome, a domain's events
@@ -913,6 +950,53 @@ pub const BrowserContext = struct {
         return true;
     }
 
+    /// `scope_id`'s scope turned auto-attach off: its debugger waits are
+    /// released, and the sessions it attached detach, each with a
+    /// Target.detachedFromTarget on the scope.
+    pub fn stopAutoAttach(self: *BrowserContext, scope_id: ?[]const u8) !void {
+        for (self.targets.items) |target| {
+            target.releaseDebuggerWaits(.{ .scope = scope_id });
+        }
+        var i: usize = 0;
+        while (i < self.attached_sessions.count()) {
+            const attached = self.attached_sessions.values()[i];
+            if (!attached.auto_attached or !optionalEql(attached.parent_id, scope_id)) {
+                i += 1;
+                continue;
+            }
+            try self.cdp.sendEvent("Target.detachedFromTarget", .{ .sessionId = attached.id }, .{ .session_id = scope_id });
+            _ = self.detachSession(attached.id);
+        }
+    }
+
+    /// The browser session `scope_id` detached, which ends its scope. As in
+    /// Chrome, its debugger waits are released and every session attached
+    /// through it detaches, with no event of its own.
+    pub fn endScope(self: *BrowserContext, scope_id: []const u8) void {
+        for (self.targets.items) |target| {
+            target.releaseDebuggerWaits(.{ .scope = scope_id });
+        }
+        var i: usize = 0;
+        while (i < self.attached_sessions.count()) {
+            const attached = self.attached_sessions.values()[i];
+            if (optionalEql(attached.parent_id, scope_id)) {
+                _ = self.detachSession(attached.id);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    // The session `scope_id`'s auto-attach gave `target`, if it is still attached.
+    pub fn autoAttachedSession(self: *const BrowserContext, target: *const Target, scope_id: ?[]const u8) ?*AttachedSession {
+        for (self.attached_sessions.values()) |attached| {
+            if (attached.target == target and attached.auto_attached and optionalEql(attached.parent_id, scope_id)) {
+                return attached;
+            }
+        }
+        return null;
+    }
+
     // Phase 2 (see detachSession): each detached session stops listening and
     // is freed, and the targets and the context stop listening for what no
     // live session has on any more.
@@ -1055,6 +1139,11 @@ pub const BrowserContext = struct {
         try cdp.link.sendJSONRaw(buf);
     }
 };
+
+pub fn optionalEql(a: ?[]const u8, b: ?[]const u8) bool {
+    if (a == null or b == null) return a == null and b == null;
+    return std.mem.eql(u8, a.?, b.?);
+}
 
 /// see: https://chromium.googlesource.com/chromium/src/+/master/third_party/blink/renderer/bindings/core/v8/V8BindingDesign.md#world
 /// The current understanding. An isolated world lives in the same isolate, but a separated context.
