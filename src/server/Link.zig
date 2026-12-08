@@ -622,56 +622,77 @@ test "link: one link backing up the inbox leaves the others reading" {
     try testing.expect((try flooding.readAvailable(1024)).pushed);
 }
 
+// A shared link on one end of a socket pair with small buffers, and a thread
+// that reads the other end 4 KB every 20 ms until the link's socket shuts.
+const SlowPeer = struct {
+    inbox: Inbox,
+    link: Link,
+    peer: posix.socket_t,
+    reader: std.Thread,
+
+    fn init(self: *SlowPeer, send_timeout_ms: i32) !void {
+        var pair: [2]posix.socket_t = undefined;
+        if (std.c.socketpair(posix.AF.LOCAL, posix.SOCK.STREAM, 0, &pair) != 0) {
+            return error.SocketPairFailed;
+        }
+        errdefer sys_net.close(pair[0]);
+        {
+            // pair[1] is the link's once its init runs
+            errdefer sys_net.close(pair[1]);
+            const small = std.mem.toBytes(@as(c_int, 4096));
+            try posix.setsockopt(pair[0], posix.SOL.SOCKET, posix.SO.RCVBUF, &small);
+            try posix.setsockopt(pair[1], posix.SOL.SOCKET, posix.SO.SNDBUF, &small);
+            const nonblocking = @as(u32, @bitCast(posix.O{ .NONBLOCK = true }));
+            const flags = try sys_net.fcntl(pair[1], posix.F.GETFL, 0);
+            _ = try sys_net.fcntl(pair[1], posix.F.SETFL, flags | nonblocking);
+        }
+
+        self.inbox = .init(testing.allocator);
+        errdefer self.inbox.deinit();
+        try self.link.init(testing.test_app, pair[1], .cdp, &self.inbox);
+        errdefer self.link.deinit();
+        self.link.shared = true;
+        self.link.send_timeout_ms = send_timeout_ms;
+        self.peer = pair[0];
+        self.reader = try std.Thread.spawn(.{}, read, .{pair[0]});
+    }
+
+    fn deinit(self: *SlowPeer) void {
+        // first, so the reader sees the end of the socket however the test ends
+        sys_net.shutdown(self.link.socket, .both) catch {};
+        self.reader.join();
+        self.link.deinit();
+        self.inbox.deinit();
+        sys_net.close(self.peer);
+    }
+
+    fn read(fd: posix.socket_t) void {
+        var buf: [4096]u8 = undefined;
+        while (true) {
+            const n = posix.read(fd, &buf) catch return;
+            if (n == 0) return;
+            lp.io.sleep(.fromMilliseconds(20), .awake) catch {};
+        }
+    }
+};
+
 // A peer that reads, but too slowly: each partial write resets a per-poll
 // wait, so only a deadline across partial writes bounds the send.
 test "link: a shared link's send waits one deadline across partial writes, and failing closes the link" {
-    var pair: [2]posix.socket_t = undefined;
-    if (std.c.socketpair(posix.AF.LOCAL, posix.SOCK.STREAM, 0, &pair) != 0) {
-        return error.SocketPairFailed;
-    }
-    // pair[1] is the link's, closed by its deinit
-    defer sys_net.close(pair[0]);
+    var slow: SlowPeer = undefined;
+    try slow.init(200);
+    defer slow.deinit();
 
-    const small = std.mem.toBytes(@as(c_int, 4096));
-    try posix.setsockopt(pair[0], posix.SOL.SOCKET, posix.SO.RCVBUF, &small);
-    try posix.setsockopt(pair[1], posix.SOL.SOCKET, posix.SO.SNDBUF, &small);
-    const nonblocking = @as(u32, @bitCast(posix.O{ .NONBLOCK = true }));
-    const flags = try sys_net.fcntl(pair[1], posix.F.GETFL, 0);
-    _ = try sys_net.fcntl(pair[1], posix.F.SETFL, flags | nonblocking);
-
-    var inbox: Inbox = .init(testing.allocator);
-    defer inbox.deinit();
-    var link: Link = undefined;
-    try link.init(testing.test_app, pair[1], .cdp, &inbox);
-    defer link.deinit();
-    link.shared = true;
-    link.send_timeout_ms = 200;
-
-    // 4 KB every 20 ms: 1 MB would take about 5 s.
-    const Reader = struct {
-        fn run(fd: posix.socket_t) void {
-            var buf: [4096]u8 = undefined;
-            while (true) {
-                const n = posix.read(fd, &buf) catch return;
-                if (n == 0) return;
-                lp.io.sleep(.fromMilliseconds(20), .awake) catch {};
-            }
-        }
-    };
-    const reader = try std.Thread.spawn(.{}, Reader.run, .{pair[0]});
-    defer reader.join();
-    // first, so the reader sees the end of the socket however the test ends
-    defer sys_net.shutdown(pair[1], .both) catch {};
-
+    // 1 MB takes the peer about 5 s
     const payload = try testing.allocator.alloc(u8, 1024 * 1024);
     defer testing.allocator.free(payload);
     @memset(payload, 'a');
 
     const start = lp.datetime.milliTimestamp(.boot);
     // The caller doesn't fail: the link does.
-    try link.send(payload);
+    try slow.link.send(payload);
     try testing.expect(lp.datetime.milliTimestamp(.boot) - start < 1000);
-    try testing.expect(link.closed);
+    try testing.expect(slow.link.closed);
 }
 
 // A peer that reads, but never catches up: each message gets through within
@@ -680,108 +701,41 @@ test "link: a shared link's send waits one deadline across partial writes, and f
 // closes: the peer costs the other clients one deadline in all, however many
 // messages it is sent.
 test "link: a shared link's sends to a peer that never catches up stop after one deadline in all" {
-    var pair: [2]posix.socket_t = undefined;
-    if (std.c.socketpair(posix.AF.LOCAL, posix.SOCK.STREAM, 0, &pair) != 0) {
-        return error.SocketPairFailed;
-    }
-    // pair[1] is the link's, closed by its deinit
-    defer sys_net.close(pair[0]);
+    var slow: SlowPeer = undefined;
+    try slow.init(200);
+    defer slow.deinit();
 
-    const small = std.mem.toBytes(@as(c_int, 4096));
-    try posix.setsockopt(pair[0], posix.SOL.SOCKET, posix.SO.RCVBUF, &small);
-    try posix.setsockopt(pair[1], posix.SOL.SOCKET, posix.SO.SNDBUF, &small);
-    const nonblocking = @as(u32, @bitCast(posix.O{ .NONBLOCK = true }));
-    const flags = try sys_net.fcntl(pair[1], posix.F.GETFL, 0);
-    _ = try sys_net.fcntl(pair[1], posix.F.SETFL, flags | nonblocking);
-
-    var inbox: Inbox = .init(testing.allocator);
-    defer inbox.deinit();
-    var link: Link = undefined;
-    try link.init(testing.test_app, pair[1], .cdp, &inbox);
-    defer link.deinit();
-    link.shared = true;
-    link.send_timeout_ms = 200;
-
-    // 4 KB every 20 ms: each 24 KB message waits about 100 ms.
-    const Reader = struct {
-        fn run(fd: posix.socket_t) void {
-            var buf: [4096]u8 = undefined;
-            while (true) {
-                const n = posix.read(fd, &buf) catch return;
-                if (n == 0) return;
-                lp.io.sleep(.fromMilliseconds(20), .awake) catch {};
-            }
-        }
-    };
-    const reader = try std.Thread.spawn(.{}, Reader.run, .{pair[0]});
-    defer reader.join();
-    // first, so the reader sees the end of the socket however the test ends
-    defer sys_net.shutdown(pair[1], .both) catch {};
-
+    // each 24 KB message waits about 100 ms
     const payload = try testing.allocator.alloc(u8, 24 * 1024);
     defer testing.allocator.free(payload);
     @memset(payload, 'a');
 
     const start = lp.datetime.milliTimestamp(.boot);
     for (0..10) |_| {
-        try link.send(payload);
+        try slow.link.send(payload);
     }
-    try testing.expect(link.closed);
+    try testing.expect(slow.link.closed);
     try testing.expect(lp.datetime.milliTimestamp(.boot) - start < 600);
 }
 
 // A peer that falls behind now and then, but takes everything sent in between,
 // keeps its link: its sends' waits count from when it last caught up.
 test "link: a shared link's peer that catches up between bursts keeps its link" {
-    var pair: [2]posix.socket_t = undefined;
-    if (std.c.socketpair(posix.AF.LOCAL, posix.SOCK.STREAM, 0, &pair) != 0) {
-        return error.SocketPairFailed;
-    }
-    // pair[1] is the link's, closed by its deinit
-    defer sys_net.close(pair[0]);
+    var slow: SlowPeer = undefined;
+    try slow.init(400);
+    defer slow.deinit();
 
-    const small = std.mem.toBytes(@as(c_int, 4096));
-    try posix.setsockopt(pair[0], posix.SOL.SOCKET, posix.SO.RCVBUF, &small);
-    try posix.setsockopt(pair[1], posix.SOL.SOCKET, posix.SO.SNDBUF, &small);
-    const nonblocking = @as(u32, @bitCast(posix.O{ .NONBLOCK = true }));
-    const flags = try sys_net.fcntl(pair[1], posix.F.GETFL, 0);
-    _ = try sys_net.fcntl(pair[1], posix.F.SETFL, flags | nonblocking);
-
-    var inbox: Inbox = .init(testing.allocator);
-    defer inbox.deinit();
-    var link: Link = undefined;
-    try link.init(testing.test_app, pair[1], .cdp, &inbox);
-    defer link.deinit();
-    link.shared = true;
-    link.send_timeout_ms = 400;
-
-    // 4 KB every 20 ms: each 24 KB burst waits about 100 ms, four of them
-    // more than the deadline.
-    const Reader = struct {
-        fn run(fd: posix.socket_t) void {
-            var buf: [4096]u8 = undefined;
-            while (true) {
-                const n = posix.read(fd, &buf) catch return;
-                if (n == 0) return;
-                lp.io.sleep(.fromMilliseconds(20), .awake) catch {};
-            }
-        }
-    };
-    const reader = try std.Thread.spawn(.{}, Reader.run, .{pair[0]});
-    defer reader.join();
-    // first, so the reader sees the end of the socket however the test ends
-    defer sys_net.shutdown(pair[1], .both) catch {};
-
+    // each 24 KB burst waits about 100 ms, four of them more than the deadline
     const payload = try testing.allocator.alloc(u8, 24 * 1024);
     defer testing.allocator.free(payload);
     @memset(payload, 'a');
 
     for (0..4) |_| {
-        try link.send(payload);
+        try slow.link.send(payload);
         for (0..100) |_| {
-            if (try sys_net.unsentBytes(pair[1]) == 0) break;
+            if (try sys_net.unsentBytes(slow.link.socket) == 0) break;
             try lp.io.sleep(.fromMilliseconds(10), .awake);
         }
     }
-    try testing.expect(link.closed == false);
+    try testing.expect(slow.link.closed == false);
 }
