@@ -209,6 +209,9 @@ fn write(self: *Link, data: []const u8) !void {
             error.BrokenPipe, error.ConnectionResetByPeer => {
                 lp.log.debug(.app, "link peer closed", .{ .err = err });
                 self.closed = true;
+                // A peer that only shut its read side (a Unix socket) sends
+                // no end: shutting ours lets the loop read one.
+                sys_net.shutdown(socket, .both) catch {};
                 return;
             },
             else => return err,
