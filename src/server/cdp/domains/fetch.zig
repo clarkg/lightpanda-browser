@@ -2303,3 +2303,171 @@ test "cdp.Fetch: closing the page cancels a paused request instead of handing it
         \\
     );
 }
+
+// A request the page waits for synchronously: a parser-blocking script or a
+// sync XHR. While it waits, only the commands a sync wait admits run. The
+// session that paused the request lets it go with Fetch.disable or
+// Target.detachFromTarget, its socket still open. Like Chrome, the request
+// then moves on and the page proceeds.
+
+// Like a client answering Fetch.requestPaused: once a request pauses, queues
+// `msgs` on the inbox. The page is inside its sync wait by then.
+fn AnswerOnPause(comptime Msgs: type) type {
+    return struct {
+        ctx: *testing.TestContext,
+        msgs: Msgs,
+        sent: bool = false,
+
+        fn onIntercept(raw: *anyopaque, intercept: *const Notification.RequestIntercept) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.sent or !intercept.wait_for_interception.*) return;
+            self.sent = true;
+            inline for (self.msgs) |msg| {
+                try self.ctx.queueMessage(msg);
+            }
+        }
+    };
+}
+
+// Loads a page whose parser-blocking script pauses at a session, which then
+// gets `msgs`. A sync wait that never lets the script go gives up after 1 s.
+// Returns whether the script ran.
+fn loadPausedScript(ctx: *testing.TestContext, bc: *CDP.BrowserContext, msgs: anytype) !bool {
+    var answer: AnswerOnPause(@TypeOf(msgs)) = .{ .ctx = ctx, .msgs = msgs };
+    try bc.notification.register(.http_request_intercept, &answer, @TypeOf(answer).onIntercept);
+    defer bc.notification.unregister(.http_request_intercept, &answer);
+
+    const page = try bc.session.createPage();
+    try page.navigate("http://127.0.0.1:9582/src/browser/tests/cdp/sync_script.html", .{});
+    var runner = bc.session.runner(.{});
+    _ = try runner.waitForFrameResult(page.frame_id, 1000, .{});
+    try testing.expect(answer.sent);
+
+    const frame = page.frame() orelse return error.FrameNotLoaded;
+    var ls: js.Local.Scope = undefined;
+    frame.js.localScope(&ls);
+    defer ls.deinit();
+    return (try ls.local.exec("window.syncScriptRan === true", null)).toBool();
+}
+
+test "cdp.Fetch: Fetch.disable lets a paused parser-blocking script run" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try twoSessions(&ctx);
+    try sendOn(&ctx, 1, "SID-B", "Fetch.enable", .{ .patterns = .{.{ .urlPattern = "*/sync_script.js" }} });
+
+    try testing.expectEqual(true, try loadPausedScript(&ctx, bc, .{
+        .{ .id = 2, .method = "Fetch.disable", .sessionId = "SID-B" },
+    }));
+    try std.testing.expectEqualStrings("ok", try replyOutcome(&ctx, 2));
+    try expectFetchEvents(&ctx,
+        \\SID-B requestPaused INT-0000000001
+        \\
+    );
+    try testing.expectEqual(0, bc.cdp.browser.http_client.intercepted);
+}
+
+test "cdp.Fetch: Target.detachFromTarget lets a paused parser-blocking script run" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try twoSessions(&ctx);
+    try sendOn(&ctx, 1, "SID-B", "Fetch.enable", .{ .patterns = .{.{ .urlPattern = "*/sync_script.js" }} });
+
+    try testing.expectEqual(true, try loadPausedScript(&ctx, bc, .{
+        .{ .id = 2, .method = "Target.detachFromTarget", .params = .{ .sessionId = "SID-B" } },
+    }));
+    try ctx.expectSentEvent("Target.detachedFromTarget", .{ .sessionId = "SID-B" }, .{});
+    try std.testing.expectEqualStrings("ok", try replyOutcome(&ctx, 2));
+    try testing.expectEqual(0, bc.cdp.browser.http_client.intercepted);
+}
+
+// Playwright's CDPSession.detach() sends Runtime.runIfWaitingForDebugger on
+// the session and waits for its answer before Target.detachFromTarget. Like
+// Chrome, the page's wait doesn't hold that answer back.
+test "cdp.Fetch: Runtime.runIfWaitingForDebugger is answered while a paused script waits" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try twoSessions(&ctx);
+    try sendOn(&ctx, 1, "SID-B", "Fetch.enable", .{ .patterns = .{.{ .urlPattern = "*/sync_script.js" }} });
+
+    try testing.expectEqual(true, try loadPausedScript(&ctx, bc, .{
+        .{ .id = 2, .method = "Runtime.runIfWaitingForDebugger", .sessionId = "SID-B" },
+        .{ .id = 3, .method = "Fetch.continueRequest", .sessionId = "SID-B", .params = .{ .requestId = "INT-0000000001" } },
+    }));
+    try ctx.read();
+    var answered: [2]?usize = .{ null, null };
+    for (ctx.received.items, 0..) |message, i| {
+        const reply_id = message.object.get("id") orelse continue;
+        if (reply_id.integer == 2) answered[0] = i;
+        if (reply_id.integer == 3) answered[1] = i;
+    }
+    try testing.expect(answered[0] != null and answered[1] != null and answered[0].? < answered[1].?);
+}
+
+// As in Chrome, the script then pauses at the next session that intercepts it.
+fn expectScriptMovesOn(let_go: anytype) !void {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try twoSessions(&ctx);
+    try sendOn(&ctx, 1, "SID-A", "Fetch.enable", .{ .patterns = .{.{ .urlPattern = "*/sync_script.js" }} });
+    try sendOn(&ctx, 2, "SID-B", "Fetch.enable", .{ .patterns = .{.{ .urlPattern = "*/sync_script.js" }} });
+
+    try testing.expectEqual(true, try loadPausedScript(&ctx, bc, .{
+        let_go,
+        .{ .id = 4, .method = "Fetch.continueRequest", .sessionId = "SID-A", .params = .{ .requestId = "INT-0000000002" } },
+    }));
+    try std.testing.expectEqualStrings("ok", try replyOutcome(&ctx, 3));
+    try std.testing.expectEqualStrings("ok", try replyOutcome(&ctx, 4));
+    try expectFetchEvents(&ctx,
+        \\SID-B requestPaused INT-0000000001
+        \\SID-A requestPaused INT-0000000002
+        \\
+    );
+    try testing.expectEqual(0, bc.cdp.browser.http_client.intercepted);
+}
+
+test "cdp.Fetch: a parser-blocking script released by Fetch.disable pauses at the next session" {
+    try expectScriptMovesOn(.{ .id = 3, .method = "Fetch.disable", .sessionId = "SID-B" });
+}
+
+test "cdp.Fetch: a parser-blocking script released by a detach pauses at the next session" {
+    try expectScriptMovesOn(.{ .id = 3, .method = "Target.detachFromTarget", .params = .{ .sessionId = "SID-B" } });
+}
+
+// The session detaches inside its own Runtime.evaluate, whose sync XHR it
+// paused. As in Chrome, the XHR completes and the evaluate gets no reply: its
+// session is gone.
+test "cdp.Fetch: a detach inside the session's own Runtime.evaluate lets its sync XHR complete" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-FS", .session_id = "SID-A", .target_id = "TID-FS-0000000".*, .url = "hi.html" });
+    _ = try bc.attachSession(try testing.firstTarget(bc), "SID-B", null);
+    try sendOn(&ctx, 1, "SID-B", "Fetch.enable", .{ .patterns = .{.{ .urlPattern = "*/xhr" }} });
+
+    // Nothing drains the inbox before the XHR's sync wait does.
+    try ctx.queueMessage(.{ .id = 3, .method = "Target.detachFromTarget", .params = .{ .sessionId = "SID-B" } });
+    const client = &bc.cdp.browser.http_client;
+    client.setWaitDeadline(lp.datetime.milliTimestamp(.boot) + 1000);
+    defer client.setWaitDeadline(null);
+    try ctx.processMessage(.{ .id = 2, .method = "Runtime.evaluate", .sessionId = "SID-B", .params = .{
+        .expression =
+        \\ window.syncStatus = 'pending';
+        \\ const x = new XMLHttpRequest();
+        \\ x.open('GET', 'http://127.0.0.1:9582/xhr', false);
+        \\ try { x.send(); window.syncStatus = x.status; } catch (e) { window.syncStatus = e.name; }
+        ,
+    } });
+
+    const frame = (try testing.firstTarget(bc)).mainFrame() orelse unreachable;
+    var ls: js.Local.Scope = undefined;
+    frame.js.localScope(&ls);
+    defer ls.deinit();
+    try testing.expectEqual("200", try (try ls.local.exec("String(window.syncStatus)", null)).toStringSlice());
+    try ctx.expectSentEvent("Target.detachedFromTarget", .{ .sessionId = "SID-B" }, .{});
+    try std.testing.expectEqualStrings("ok", try replyOutcome(&ctx, 3));
+    try testing.expectError(error.NoReply, replyOutcome(&ctx, 2));
+    try expectFetchEvents(&ctx,
+        \\SID-B requestPaused INT-0000000001
+        \\
+    );
+}
