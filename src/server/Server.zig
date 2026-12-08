@@ -6397,3 +6397,132 @@ test "server: a script sent with its page's creation to a pageless browser still
         try testing.expect(lp.datetime.milliTimestamp(.boot) < end);
     }
 }
+
+// While A waits in LP.waitUntil, B disposes the browser context, waits for its
+// reply (not pipelining), and then calls Target.createTarget. If another
+// client's commands are queued behind B's dispose, drainInbox(.all) keeps
+// popping at command_depth >= 2 and refuses B's createTarget with -32000 even
+// though disposeBrowserContext already replied {}.
+test "server: Target.createTarget after awaiting Target.disposeBrowserContext succeeds while another client waits" {
+    var lt = try LoopTest.init();
+    defer lt.deinit();
+    var browser = try lt.postBrowser("");
+    var a = try LoopClient.rejoin(&lt, browser.path());
+    defer a.deinit();
+    var b = try LoopClient.open(&lt, browser.path());
+    defer b.deinit();
+    var c = try LoopClient.open(&lt, browser.path());
+    defer c.deinit();
+
+    var page = try a.newPage("about:blank");
+    const contexts = try b.command("Target.getBrowserContexts", "{}", null);
+    defer contexts.deinit();
+    var id_buf: [64]u8 = undefined;
+    _ = try a.busyPage(page.session(), &a, page.session(), &id_buf);
+
+    const waiting = try a.sendCommand("LP.waitUntil", "{\"until\":\"networkidle\",\"timeout\":3000}", page.session());
+    lt.runFor(100);
+
+    const ClientB = struct {
+        sock: posix.socket_t,
+        dispose_id: i64,
+        got_dispose_reply: bool = false,
+        got_create_reply: std.atomic.Value(bool) = .init(false),
+        got_error: bool = false,
+        err_msg: [256]u8 = undefined,
+        err_len: usize = 0,
+
+        fn readMsg(sock: posix.socket_t, reader: *WS.ReaderNoMask) ?[]const u8 {
+            const deadline = lp.datetime.milliTimestamp(.boot) + 2_000;
+            while (true) {
+                if (reader.next() catch return null) |msg| {
+                    if (msg.type != .text) continue;
+                    return msg.data;
+                }
+                reader.compact();
+                const now = lp.datetime.milliTimestamp(.boot);
+                if (now >= deadline) return null;
+                var pfd = [_]posix.pollfd{.{ .fd = sock, .events = posix.POLL.IN, .revents = 0 }};
+                const r = posix.poll(&pfd, @intCast(deadline - now)) catch return null;
+                if (r == 0) return null;
+                const n = posix.read(sock, reader.readBuf()) catch |err| switch (err) {
+                    error.WouldBlock => continue,
+                    else => return null,
+                };
+                if (n == 0) return null;
+                reader.len += n;
+            }
+        }
+
+        fn run(self: *@This()) void {
+            var reader = WS.ReaderNoMask.init(testing.allocator, 64 * 1024) catch return;
+            defer reader.deinit();
+            while (readMsg(self.sock, &reader)) |data| {
+                const parsed = std.json.parseFromSlice(std.json.Value, testing.allocator, data, .{}) catch continue;
+                defer parsed.deinit();
+                if (parsed.value.object.get("id")) |id| {
+                    if (id.integer == self.dispose_id) {
+                        self.got_dispose_reply = true;
+                        break;
+                    }
+                }
+            }
+            if (!self.got_dispose_reply) return;
+
+            // Strictly sequential: send Target.createTarget only after receiving dispose's reply.
+            const payload = "{\"id\":9999,\"method\":\"Target.createTarget\",\"params\":{\"url\":\"about:blank\"}}";
+            var frame_buf: [256]u8 = undefined;
+            frame_buf[0] = 0x81;
+            frame_buf[1] = 0x80 | @as(u8, @intCast(payload.len));
+            frame_buf[2..6].* = .{ 0, 0, 0, 0 };
+            @memcpy(frame_buf[6..][0..payload.len], payload);
+            sys_net.writeAll(self.sock, frame_buf[0 .. 6 + payload.len]) catch return;
+
+            while (readMsg(self.sock, &reader)) |data| {
+                const parsed = std.json.parseFromSlice(std.json.Value, testing.allocator, data, .{}) catch continue;
+                defer parsed.deinit();
+                if (parsed.value.object.get("id")) |id| {
+                    if (id.integer == 9999) {
+                        if (parsed.value.object.get("error")) |e| {
+                            self.got_error = true;
+                            const s = std.mem.print(&self.err_msg, "{f}", .{std.json.fmt(e, .{})}) catch "";
+                            self.err_len = s.len;
+                        }
+                        self.got_create_reply.store(true, .release);
+                        return;
+                    }
+                }
+            }
+        }
+    };
+
+    var cb: ClientB = .{ .sock = b.socket, .dispose_id = b.next_id + 1 };
+    const tb = try std.Thread.spawn(.{}, ClientB.run, .{&cb});
+    lp.io.sleep(.fromMilliseconds(10), .awake) catch {};
+
+    var params_buf: [128]u8 = undefined;
+    const ctx_id = contexts.value.object.get("result").?.object.get("browserContextIds").?.array.items[0].string;
+    const dispose_params = try std.mem.print(&params_buf, "{{\"browserContextId\":\"{s}\"}}", .{ctx_id});
+    const dispose_id = try b.sendCommand("Target.disposeBrowserContext", dispose_params, null);
+    try testing.expectEqual(cb.dispose_id, dispose_id);
+    // Harmless commands from C behind B's dispose keep LP.waitUntil's
+    // drainInbox(.all) running while B receives {} and sends Target.createTarget.
+    for (0..4000) |_| {
+        _ = try c.sendCommand("Browser.getVersion", "{}", null);
+    }
+
+    const end = lp.datetime.milliTimestamp(.boot) + 2_000;
+    while (lp.datetime.milliTimestamp(.boot) < end and !cb.got_create_reply.load(.acquire)) {
+        lt.turn();
+    }
+    tb.join();
+
+    errdefer std.debug.print("createTarget error: {s}\n", .{cb.err_msg[0..cb.err_len]});
+    try testing.expect(cb.got_dispose_reply);
+    try testing.expect(cb.got_create_reply.load(.acquire));
+    try testing.expectEqual(false, cb.got_error);
+
+    const waited = try a.replyWithin(waiting, 1_000);
+    try testing.expect(waited != null);
+    waited.?.deinit();
+}
