@@ -63,8 +63,8 @@ link: Link,
 browser: Browser,
 allocator: Allocator,
 
-// when true, any target creation must be attached.
-target_auto_attach: bool = false,
+// Browser-level attachment policy for newly created page targets.
+target_auto_attach: enum { disabled, running, waiting } = .disabled,
 
 // Target.setDiscoverTargets: when true, page target changes are reported
 // via Target.targetInfoChanged.

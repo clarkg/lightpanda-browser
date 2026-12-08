@@ -245,7 +245,10 @@ fn createTarget(cmd: *CDP.Command) !void {
     }, .{});
 
     // attach to the target only if auto attach is set.
-    if (cmd.cdp.target_auto_attach) {
+    if (cmd.cdp.target_auto_attach != .disabled) {
+        if (cmd.cdp.target_auto_attach == .waiting and URL.isAboutBlank(params.url)) {
+            frame.page.startup = .waiting_for_debugger;
+        }
         try doAttachtoTarget(cmd, target);
     }
 
@@ -310,6 +313,7 @@ fn attachToTarget(cmd: *CDP.Command) !void {
     try cmd.sendEvent("Target.attachedToTarget", AttachToTarget{
         .sessionId = session.id,
         .targetInfo = targetInfo(target).?,
+        .waitingForDebugger = if (target.mainPage()) |page| page.startup == .waiting_for_debugger else false,
     }, .{ .session_id = parent_id });
 
     return cmd.sendResult(.{ .sessionId = session.id }, .{});
@@ -527,13 +531,18 @@ fn setAutoAttach(cmd: *CDP.Command) !void {
         }
     }
 
-    // set a flag to send Target.attachedToTarget events
-    cmd.cdp.target_auto_attach = params.autoAttach;
+    cmd.cdp.target_auto_attach = if (!params.autoAttach or !filterIncludesPage(params.filter))
+        .disabled
+    else if (params.waitForDebuggerOnStart)
+        .waiting
+    else
+        .running;
 
-    if (cmd.cdp.target_auto_attach == false) {
+    if (cmd.cdp.target_auto_attach == .disabled) {
         // detach from all currently attached targets.
         if (cmd.browser_context) |bc| {
             for (bc.targets.items) |target| {
+                if (target.mainPage()) |page| page.startup = .running;
                 const session_id = target.session_id orelse continue;
                 try cmd.sendEvent("Target.detachedFromTarget", .{
                     .sessionId = session_id,
@@ -602,6 +611,7 @@ fn doAttachtoTarget(cmd: *CDP.Command, target: *CDP.Target) !void {
     try cmd.sendEvent("Target.attachedToTarget", AttachToTarget{
         .sessionId = target.session_id.?,
         .targetInfo = targetInfo(target).?,
+        .waitingForDebugger = if (target.mainPage()) |page| page.startup == .waiting_for_debugger else false,
     }, .{ .session_id = parent_id });
 }
 
@@ -1433,6 +1443,255 @@ fn sentEvents(ctx: *testing.TestContext, method: []const u8) ![]std.json.Value {
     return events.items;
 }
 
+test "cdp.target: startup wait reports the explicit blank target as waiting" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    _ = try ctx.loadBrowserContext(.{});
+    try ctx.processMessage(.{ .id = 1, .method = "Target.setAutoAttach", .params = .{ .autoAttach = true, .waitForDebuggerOnStart = true } });
+    try ctx.processMessage(.{ .id = 2, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
+
+    const events = try sentEvents(&ctx, "Target.attachedToTarget");
+    try testing.expectEqual(1, events.len);
+    try testing.expectEqual(true, events[0].object.get("params").?.object.get("waitingForDebugger").?.bool);
+}
+
+test "cdp.target: startup wait holds Page.navigate from an untouched blank target" {
+    try startupNavigation(true, .navigate, false);
+}
+
+test "cdp.target: startup wait allows evaluate but holds Page.navigate" {
+    try startupNavigation(true, .navigate, true);
+}
+
+test "cdp.target: startup wait holds location.assign from a blank target" {
+    try startupNavigation(true, .location, true);
+}
+
+test "cdp.target: startup wait false allows Page.navigate before resume" {
+    try startupNavigation(false, .navigate, false);
+}
+
+test "cdp.target: startup wait false allows location.assign before resume" {
+    try startupNavigation(false, .location, true);
+}
+
+fn startupNavigation(wait: bool, via: enum { navigate, location }, evaluate_before: bool) !void {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    _ = try ctx.loadBrowserContext(.{});
+    try ctx.processMessage(.{ .id = 1, .method = "Target.setAutoAttach", .params = .{ .autoAttach = true, .waitForDebuggerOnStart = wait } });
+    try ctx.processMessage(.{ .id = 2, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
+    const target = try testing.firstTarget(&ctx.cdp().browser_context.?);
+    const sid = target.session_id.?;
+    const frame_id = target.frame_id.?;
+
+    try ctx.processMessage(.{ .id = 3, .method = "Network.enable", .sessionId = sid });
+    try ctx.processMessage(.{ .id = 4, .method = "Page.enable", .sessionId = sid });
+    try ctx.processMessage(.{ .id = 5, .method = "Page.addScriptToEvaluateOnNewDocument", .sessionId = sid, .params = .{
+        .source = "globalThis.startupConfigured = true",
+    } });
+    try testing.expect((try sentResult(&ctx, 5)) != null);
+    if (evaluate_before) {
+        try ctx.processMessage(.{ .id = 6, .method = "Runtime.evaluate", .sessionId = sid, .params = .{ .expression = "location.href" } });
+        try ctx.expectSentResult(.{ .result = .{ .type = "string", .value = "about:blank" } }, .{ .id = 6 });
+    }
+
+    const url = "http://127.0.0.1:9582/src/browser/tests/cdp/startup_navigation.html";
+    switch (via) {
+        .navigate => try ctx.processMessage(.{ .id = 7, .method = "Page.navigate", .sessionId = sid, .params = .{ .url = url } }),
+        .location => {
+            try ctx.processMessage(.{ .id = 7, .method = "Runtime.evaluate", .sessionId = sid, .params = .{
+                .expression = "location.assign('" ++ url ++ "'); 'scheduled'",
+            } });
+            try ctx.expectSentResult(.{ .result = .{ .type = "string", .value = "scheduled" } }, .{ .id = 7 });
+        },
+    }
+
+    // A runner tick processes queued JS navigation before polling HTTP.
+    var runner = target.session.runner(.{});
+    _ = try runner.tickForFrame(frame_id, 20, .{ .until = .done });
+    if (wait) {
+        try testing.expectEqual(0, (try sentEvents(&ctx, "Network.requestWillBeSent")).len);
+        try testing.expectEqual(0, (try sentEvents(&ctx, "Page.frameNavigated")).len);
+        if (via == .navigate) try testing.expect((try sentResult(&ctx, 7)) == null);
+        try ctx.processMessage(.{ .id = 8, .method = "Runtime.evaluate", .sessionId = sid, .params = .{ .expression = "location.href" } });
+        try ctx.expectSentResult(.{ .result = .{ .type = "string", .value = "about:blank" } }, .{ .id = 8 });
+    } else {
+        try runner.waitForFrame(frame_id, 2000, .{ .until = .done });
+        try testing.expectEqual(1, (try sentEvents(&ctx, "Network.requestWillBeSent")).len);
+        try testing.expect((try sentResult(&ctx, 7)) != null);
+    }
+
+    try ctx.processMessage(.{ .id = 9, .method = "Runtime.runIfWaitingForDebugger", .sessionId = sid });
+    try ctx.expectSentResult(null, .{ .id = 9, .session_id = sid });
+    try runner.waitForFrame(frame_id, 2000, .{ .until = .done });
+    try testing.expectEqual(1, (try sentEvents(&ctx, "Network.requestWillBeSent")).len);
+    try testing.expect((try sentResult(&ctx, 7)) != null);
+    try ctx.processMessage(.{ .id = 10, .method = "Runtime.evaluate", .sessionId = sid, .params = .{
+        .expression = "document.title + ':' + globalThis.startupRuns",
+    } });
+    try ctx.expectSentResult(.{ .result = .{ .type = "string", .value = "configured:1" } }, .{ .id = 10 });
+}
+
+test "cdp.target: startup wait resumes one target twice and closes another queued target" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const a = try createWaitingTarget(&ctx);
+    try ctx.processMessage(.{ .id = 20, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
+    const b = ctx.cdp().browser_context.?.targets.items[1];
+    try ctx.processMessage(.{ .id = 21, .method = "Network.enable", .sessionId = b.session_id.? });
+    try ctx.processMessage(.{ .id = 22, .method = "Page.navigate", .sessionId = a.session_id.?, .params = .{ .url = startup_url ++ "?a" } });
+    try ctx.processMessage(.{ .id = 23, .method = "Page.navigate", .sessionId = b.session_id.?, .params = .{ .url = startup_url ++ "?b" } });
+    try ctx.processMessage(.{ .id = 24, .method = "Runtime.runIfWaitingForDebugger", .sessionId = b.session_id.? });
+    try ctx.processMessage(.{ .id = 25, .method = "Runtime.runIfWaitingForDebugger", .sessionId = b.session_id.? });
+    var runner = b.session.runner(.{});
+    try runner.waitForFrame(b.frame_id.?, 2000, .{ .until = .done });
+    try testing.expect((try sentResult(&ctx, 22)) == null);
+    try testing.expect((try sentResult(&ctx, 23)) != null);
+    try std.testing.expectEqualStrings("about:blank", a.mainFrame().?.url);
+    try testing.expectEqual(1, (try sentEvents(&ctx, "Network.requestWillBeSent")).len);
+    const closed_id = a.target_id.?;
+    try ctx.processMessage(.{ .id = 26, .method = "Target.closeTarget", .params = .{ .targetId = &closed_id } });
+    _ = try runner.tickForFrame(b.frame_id.?, 20, .{ .until = .done });
+    try testing.expectEqual(1, (try sentEvents(&ctx, "Network.requestWillBeSent")).len);
+    try ctx.expectSentResult(.{ .success = true }, .{ .id = 26 });
+    try ctx.expectSentResult(.{ .errorText = "net::ERR_ABORTED" }, .{ .id = 22 });
+    try ctx.processMessage(.{ .id = 28, .method = "Target.closeTarget", .params = .{ .targetId = &closed_id } });
+    try ctx.expectSentError(-31998, "UnknownTargetId", .{ .id = 28 });
+    try testing.expectEqual(1, (try sentEvents(&ctx, "Target.targetDestroyed")).len);
+    try ctx.expectSentEvent("Target.targetDestroyed", .{ .targetId = &closed_id }, .{});
+    try ctx.processMessage(.{ .id = 27, .method = "Runtime.evaluate", .sessionId = b.session_id.?, .params = .{ .expression = "globalThis.startupRuns" } });
+    try ctx.expectSentResult(.{ .result = .{ .type = "number", .value = 1 } }, .{ .id = 27 });
+}
+
+test "cdp.target: startup wait replaces navigation and keeps its command session" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const target = try createWaitingTarget(&ctx);
+    const primary = target.session_id.?;
+    try ctx.processMessage(.{ .id = 20, .method = "Target.attachToTarget", .params = .{ .targetId = &target.target_id.? } });
+    const aux = (try sentResult(&ctx, 20)).?.object.get("sessionId").?.string;
+    try ctx.processMessage(.{ .id = 21, .method = "Page.navigate", .sessionId = primary, .params = .{ .url = startup_url ++ "?old" } });
+    try ctx.processMessage(.{ .id = 22, .method = "Page.navigate", .sessionId = aux, .params = .{
+        .url = startup_url ++ "?new",
+        .referrer = "http://referrer.example/setup",
+        .referrerPolicy = "unsafeUrl",
+    } });
+    try ctx.expectSentResult(.{ .errorText = "net::ERR_ABORTED" }, .{ .id = 21, .session_id = primary });
+    try ctx.processMessage(.{ .id = 23, .method = "Runtime.evaluate", .sessionId = primary, .params = .{
+        .expression = "location.assign('" ++ startup_url ++ "?ignored'); 'setup works'",
+    } });
+    try ctx.expectSentResult(.{ .result = .{ .value = "setup works" } }, .{ .id = 23 });
+    try ctx.processMessage(.{ .id = 24, .method = "Runtime.runIfWaitingForDebugger", .sessionId = aux });
+    var runner = target.session.runner(.{});
+    try runner.waitForFrame(target.frame_id.?, 2000, .{ .until = .done });
+    try ctx.expectSentResult(.{ .frameId = &target.target_id.? }, .{ .id = 22, .session_id = aux });
+    const requests = try sentEvents(&ctx, "Network.requestWillBeSent");
+    try testing.expectEqual(1, requests.len);
+    try std.testing.expectEqualStrings(startup_url ++ "?new", requests[0].object.get("params").?.object.get("request").?.object.get("url").?.string);
+    try ctx.processMessage(.{ .id = 25, .method = "Runtime.evaluate", .sessionId = primary, .params = .{ .expression = "document.referrer" } });
+    try ctx.expectSentResult(.{ .result = .{ .value = "http://referrer.example/setup" } }, .{ .id = 25 });
+}
+
+test "cdp.target: startup wait keeps an auxiliary command after primary detach" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const target = try createWaitingTarget(&ctx);
+    const primary = target.session_id.?;
+    try ctx.processMessage(.{ .id = 20, .method = "Target.attachToTarget", .params = .{ .targetId = &target.target_id.? } });
+    const aux = (try sentResult(&ctx, 20)).?.object.get("sessionId").?.string;
+    try ctx.processMessage(.{ .id = 26, .method = "Page.enable", .sessionId = aux });
+    try ctx.processMessage(.{ .id = 21, .method = "Page.addScriptToEvaluateOnNewDocument", .sessionId = aux, .params = .{ .source = "globalThis.startupConfigured = true" } });
+    try ctx.processMessage(.{ .id = 22, .method = "Page.navigate", .sessionId = aux, .params = .{ .url = startup_url } });
+    try ctx.processMessage(.{ .id = 23, .method = "Target.detachFromTarget", .params = .{ .sessionId = primary } });
+    try ctx.processMessage(.{ .id = 24, .method = "Runtime.runIfWaitingForDebugger", .sessionId = aux });
+    var runner = target.session.runner(.{});
+    try runner.waitForFrame(target.frame_id.?, 2000, .{ .until = .done });
+    try ctx.expectSentResult(.{ .frameId = &target.target_id.? }, .{ .id = 22, .session_id = aux });
+    try ctx.processMessage(.{ .id = 25, .method = "Runtime.evaluate", .sessionId = aux, .params = .{ .expression = "document.title" } });
+    try ctx.expectSentResult(.{ .result = .{ .value = "configured" } }, .{ .id = 25, .session_id = aux });
+}
+
+test "cdp.target: startup wait replaces queued page navigation" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const target = try createWaitingTarget(&ctx);
+    try ctx.processMessage(.{ .id = 20, .method = "Runtime.evaluate", .sessionId = target.session_id.?, .params = .{
+        .expression = "location.assign('" ++ startup_url ++ "?old'); location.assign('" ++ startup_url ++ "?new')",
+    } });
+    var runner = target.session.runner(.{});
+    _ = try runner.tickForFrame(target.frame_id.?, 20, .{ .until = .done });
+    try testing.expectEqual(0, (try sentEvents(&ctx, "Network.requestWillBeSent")).len);
+    try ctx.processMessage(.{ .id = 21, .method = "Runtime.runIfWaitingForDebugger", .sessionId = target.session_id.? });
+    try runner.waitForFrame(target.frame_id.?, 2000, .{ .until = .done });
+    try std.testing.expectEqualStrings(startup_url ++ "?new", target.mainFrame().?.url);
+    try testing.expectEqual(1, (try sentEvents(&ctx, "Network.requestWillBeSent")).len);
+}
+
+test "cdp.target: startup wait mode changes apply only to future targets" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const waiting = try createWaitingTarget(&ctx);
+    try ctx.processMessage(.{ .id = 20, .method = "Page.navigate", .sessionId = waiting.session_id.?, .params = .{ .url = startup_url } });
+    try ctx.processMessage(.{ .id = 21, .method = "Target.setAutoAttach", .params = .{ .autoAttach = true, .waitForDebuggerOnStart = false } });
+    try ctx.processMessage(.{ .id = 22, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
+    const running = ctx.cdp().browser_context.?.targets.items[1];
+    try ctx.processMessage(.{ .id = 23, .method = "Target.setAutoAttach", .params = .{ .autoAttach = true, .waitForDebuggerOnStart = true } });
+    try navigateTarget(&ctx, running, 24, "cdp/startup_navigation.html");
+    try testing.expect((try sentResult(&ctx, 20)) == null);
+    try testing.expect((try sentResult(&ctx, 24)) != null);
+    try std.testing.expectEqualStrings("about:blank", waiting.mainFrame().?.url);
+    try ctx.processMessage(.{ .id = 25, .method = "Runtime.runIfWaitingForDebugger", .sessionId = waiting.session_id.? });
+    var runner = waiting.session.runner(.{});
+    try runner.waitForFrame(waiting.frame_id.?, 2000, .{ .until = .done });
+    try testing.expect((try sentResult(&ctx, 20)) != null);
+}
+
+test "cdp.target: startup wait disabling auto attach releases detached navigation" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const target = try createWaitingTarget(&ctx);
+    const sid = target.session_id.?;
+    try ctx.processMessage(.{ .id = 20, .method = "Page.navigate", .sessionId = sid, .params = .{ .url = startup_url } });
+    try ctx.processMessage(.{ .id = 21, .method = "Target.detachFromTarget", .params = .{ .sessionId = sid } });
+    var runner = target.session.runner(.{});
+    _ = try runner.tickForFrame(target.frame_id.?, 20, .{ .until = .done });
+    try std.testing.expectEqualStrings("about:blank", target.mainFrame().?.url);
+    try ctx.processMessage(.{ .id = 22, .method = "Target.setAutoAttach", .params = .{ .autoAttach = false, .waitForDebuggerOnStart = false } });
+    try runner.waitForFrame(target.frame_id.?, 2000, .{ .until = .done });
+    try std.testing.expectEqualStrings(startup_url, target.mainFrame().?.url);
+    try testing.expect((try sentResult(&ctx, 20)) == null);
+    try ctx.processMessage(.{ .id = 23, .method = "Target.attachToTarget", .params = .{ .targetId = &target.target_id.? } });
+    try ctx.processMessage(.{ .id = 24, .method = "Runtime.evaluate", .sessionId = target.session_id.?, .params = .{ .expression = "globalThis.startupRuns" } });
+    try ctx.expectSentResult(.{ .result = .{ .type = "number", .value = 1 } }, .{ .id = 24 });
+}
+
+test "cdp.target: startup wait does not defer an initially nonblank target" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    _ = try createWaitingTarget(&ctx);
+    try ctx.processMessage(.{ .id = 20, .method = "Target.createTarget", .params = .{ .url = startup_url } });
+    const target = ctx.cdp().browser_context.?.targets.items[1];
+    var runner = target.session.runner(.{});
+    try runner.waitForFrame(target.frame_id.?, 2000, .{ .until = .done });
+    try std.testing.expectEqualStrings(startup_url, target.mainFrame().?.url);
+    try ctx.processMessage(.{ .id = 21, .method = "Runtime.evaluate", .sessionId = target.session_id.?, .params = .{ .expression = "globalThis.startupRuns" } });
+    try ctx.expectSentResult(.{ .result = .{ .type = "number", .value = 1 } }, .{ .id = 21 });
+}
+
+const startup_url = "http://127.0.0.1:9582/src/browser/tests/cdp/startup_navigation.html";
+
+fn createWaitingTarget(ctx: *testing.TestContext) !*CDP.Target {
+    _ = try ctx.loadBrowserContext(.{});
+    try ctx.processMessage(.{ .id = 1, .method = "Target.setAutoAttach", .params = .{ .autoAttach = true, .waitForDebuggerOnStart = true } });
+    try ctx.processMessage(.{ .id = 2, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
+    const target = try testing.firstTarget(&ctx.cdp().browser_context.?);
+    try ctx.processMessage(.{ .id = 3, .method = "Network.enable", .sessionId = target.session_id.? });
+    return target;
+}
+
 test "cdp.target: several targets in one browser context" {
     var ctx = try testing.context();
     defer ctx.deinit();
@@ -1583,7 +1842,7 @@ test "cdp.target: setAutoAttach on a page session doesn't attach new pages" {
 
     try ctx.processMessage(.{ .id = 3, .method = "Target.setAutoAttach", .sessionId = first_session_id, .params = .{ .autoAttach = true, .waitForDebuggerOnStart = false, .flatten = true } });
     try ctx.expectSentResult(null, .{ .id = 3, .session_id = first_session_id });
-    try testing.expectEqual(false, ctx.cdp().target_auto_attach);
+    try testing.expectEqual(.disabled, ctx.cdp().target_auto_attach);
 
     try ctx.processMessage(.{ .id = 4, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
     const second = bc.targets.items[1];
