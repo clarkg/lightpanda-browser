@@ -19,6 +19,7 @@
 const lp = @import("lightpanda");
 
 const Inbox = @import("../Inbox.zig");
+const HttpClient = @import("../network/HttpClient.zig");
 const Browser = @import("../browser/Browser.zig");
 const Session = @import("../browser/Session.zig");
 
@@ -74,13 +75,15 @@ pub fn connectionScoped(self: *const Driver) bool {
     };
 }
 
-// Worker thread. Whether a queued close or disconnect interrupts a sync wait.
-// It does unless the browser is shared: a client's leave then runs at once
-// inside the wait (CDP.leave) and hands on the request the page waits for.
-pub fn closeInterruptsSyncWait(self: *const Driver) bool {
+// Worker thread, in sync wait `wait`. Whether queued `msg`, which the wait
+// can't dispatch, ends it.
+pub fn interruptsSyncWait(self: *const Driver, msg: *Inbox.Message, wait: *const HttpClient.SyncWait) bool {
     return switch (self.impl) {
-        .cdp => |cdp| cdp.kind == .private,
-        .bidi => true,
+        .cdp => |cdp| switch (cdp.kind) {
+            .private => HttpClient.isSyncWaitInterrupt(msg),
+            .shared => cdp.interruptsSyncWait(msg, wait),
+        },
+        .bidi => HttpClient.isSyncWaitInterrupt(msg),
     };
 }
 

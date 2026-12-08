@@ -126,13 +126,13 @@ fn take(self: *Inbox, node: *DoublyLinkedList.Node) *Message {
 // syncRequest to notice a queued teardown command (which sync_wait can't
 // safely dispatch mid-parse) so it can abort the blocking fetch instead
 // of stalling for the full per-request timeout.
-pub fn contains(self: *Inbox, predicate: *const fn (*Message) bool) bool {
+pub fn contains(self: *Inbox, context: anytype, comptime predicate: fn (@TypeOf(context), *Message) bool) bool {
     self.mutex.lockUncancelable(lp.io);
     defer self.mutex.unlock(lp.io);
     var it = self.queue.first;
     while (it) |node| : (it = node.next) {
         const msg: *Message = @fieldParentPtr("node", node);
-        if (predicate(msg)) return true;
+        if (predicate(context, msg)) return true;
     }
     return false;
 }

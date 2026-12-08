@@ -346,7 +346,7 @@ pub fn waitForImport(self: *ScriptManagerBase, url: [:0]const u8) !ModuleSource 
         };
         switch (entry.value_ptr.state) {
             .loading => {
-                _ = try client.tickSync(200);
+                _ = try client.tickSync(frame_id, 200);
                 continue;
             },
             .done => |script| {
