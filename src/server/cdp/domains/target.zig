@@ -2085,6 +2085,95 @@ test "cdp.target: a page session's discovery is its own" {
     try std.testing.expectEqualStrings(try testing.arena_allocator.print("SID-1+{s}", .{t1}), try discoveryLog(&ctx, mark));
 }
 
+// Inspector.detached, Target.detachedFromTarget and Target.targetDestroyed
+// sent from message `from` on, one line each: the envelope ("root" or the
+// session the event was sent on), the method, and its session or target if
+// it has one.
+fn closeLog(ctx: *testing.TestContext, from: usize) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(testing.arena_allocator);
+    var i = from;
+    while (try ctx.getSentMessage(i)) |msg| : (i += 1) {
+        const method = (msg.object.get("method") orelse continue).string;
+        const params = msg.object.get("params").?.object;
+        const subject: ?[]const u8 = if (std.mem.eql(u8, method, "Inspector.detached"))
+            null
+        else if (std.mem.eql(u8, method, "Target.detachedFromTarget"))
+            params.get("sessionId").?.string
+        else if (std.mem.eql(u8, method, "Target.targetDestroyed"))
+            params.get("targetId").?.string
+        else
+            continue;
+        const envelope = if (msg.object.get("sessionId")) |sid| sid.string else "root";
+        try out.writer.print("{s} {s}", .{ envelope, method });
+        if (subject) |s| try out.writer.print(" {s}", .{s});
+        try out.writer.writeByte('\n');
+    }
+    return out.written();
+}
+
+const CloseHow = enum { close_target, page_close, dispose };
+
+// Chrome sends nothing on a session after its detach. A closing target's own
+// session with discovery on gets Inspector.detached, never the target's
+// targetDestroyed. The other scopes with discovery on get it after the
+// detach, in the order Chrome sent it.
+fn expectOwnSessionMissesTargetDestroyed(how: CloseHow) !void {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try ctx.loadBrowserContext(.{});
+    try ctx.processMessage(.{ .id = 1, .method = "Target.setDiscoverTargets", .params = .{ .discover = true } });
+    try ctx.processMessage(.{ .id = 2, .method = "Target.attachToBrowserTarget" });
+    try ctx.processMessage(.{ .id = 3, .method = "Target.setDiscoverTargets", .sessionId = "BSID-1", .params = .{ .discover = true } });
+    try ctx.processMessage(.{ .id = 4, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
+    try ctx.processMessage(.{ .id = 5, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
+    const t0 = bc.targets.items[0].target_id.?;
+    const t1 = bc.targets.items[1].target_id.?;
+    try ctx.processMessage(.{ .id = 6, .method = "Target.attachToTarget", .params = .{ .targetId = &t0 } });
+    try ctx.expectSentResult(.{ .sessionId = "SID-1" }, .{ .id = 6 });
+    try ctx.processMessage(.{ .id = 7, .method = "Target.attachToTarget", .params = .{ .targetId = &t1 } });
+    try ctx.expectSentResult(.{ .sessionId = "SID-2" }, .{ .id = 7 });
+    try ctx.processMessage(.{ .id = 8, .method = "Target.setDiscoverTargets", .sessionId = "SID-1", .params = .{ .discover = true } });
+    try ctx.processMessage(.{ .id = 9, .method = "Target.setDiscoverTargets", .sessionId = "SID-2", .params = .{ .discover = true } });
+
+    const mark = try sentCount(&ctx);
+    switch (how) {
+        .close_target => try ctx.processMessage(.{ .id = 10, .method = "Target.closeTarget", .params = .{ .targetId = &t0 } }),
+        .page_close => try ctx.processMessage(.{ .id = 10, .method = "Page.close", .sessionId = "SID-1" }),
+        .dispose => try ctx.processMessage(.{ .id = 10, .method = "Target.disposeBrowserContext", .params = .{ .browserContextId = bc.id } }),
+    }
+
+    const t0_closed = try testing.arena_allocator.print(
+        \\SID-1 Inspector.detached
+        \\root Target.detachedFromTarget SID-1
+        \\root Target.targetDestroyed {s}
+        \\BSID-1 Target.targetDestroyed {s}
+        \\SID-2 Target.targetDestroyed {s}
+        \\
+    , .{ &t0, &t0, &t0 });
+    // Lightpanda's one context holds both targets, so disposing it closes
+    // both. SID-2 still hears of the first, as in Chrome, before its own close.
+    const expected = if (how == .dispose) try testing.arena_allocator.print(
+        \\{s}SID-2 Inspector.detached
+        \\root Target.detachedFromTarget SID-2
+        \\root Target.targetDestroyed {s}
+        \\BSID-1 Target.targetDestroyed {s}
+        \\
+    , .{ t0_closed, &t1, &t1 }) else t0_closed;
+    try std.testing.expectEqualStrings(expected, try closeLog(&ctx, mark));
+}
+
+test "cdp.target: Target.closeTarget sends no targetDestroyed on the target's own session" {
+    try expectOwnSessionMissesTargetDestroyed(.close_target);
+}
+
+test "cdp.target: Page.close sends no targetDestroyed on the target's own session" {
+    try expectOwnSessionMissesTargetDestroyed(.page_close);
+}
+
+test "cdp.target: disposeBrowserContext sends no targetDestroyed on a target's own session" {
+    try expectOwnSessionMissesTargetDestroyed(.dispose);
+}
+
 test "cdp.target: targetInfoChanged goes to each scope with discovery on" {
     var ctx = try testing.context();
     defer ctx.deinit();
