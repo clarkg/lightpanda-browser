@@ -711,6 +711,7 @@ fn removeLink(self: *Server, worker: *Worker, link: *Link) void {
     worker.links.remove(&link.server_node);
     if (worker.links.first != null) {
         self.extra_links -= 1;
+        self.slotFreed();
     }
 }
 
