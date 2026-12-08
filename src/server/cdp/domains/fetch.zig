@@ -2304,6 +2304,77 @@ test "cdp.Fetch: closing the page cancels a paused request instead of handing it
     );
 }
 
+// A tab whose primary session SID-A has Fetch off. Browser session BSID-1
+// attaches SID-1, then SID-2, and with `outside` the root attaches SID-3
+// after them. Each intercepts the response of */xhr.
+fn browserScopeSessions(ctx: *testing.TestContext, outside: bool) !*CDP.BrowserContext {
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-FS", .session_id = "SID-A", .target_id = "TID-FS-0000000".* });
+    try ctx.processMessage(.{ .id = 1, .method = "Target.attachToBrowserTarget" });
+    try ctx.processMessage(.{ .id = 2, .method = "Target.attachToTarget", .sessionId = "BSID-1", .params = .{ .targetId = "TID-FS-0000000" } });
+    try ctx.expectSentResult(.{ .sessionId = "SID-1" }, .{ .id = 2, .session_id = "BSID-1" });
+    try ctx.processMessage(.{ .id = 3, .method = "Target.attachToTarget", .sessionId = "BSID-1", .params = .{ .targetId = "TID-FS-0000000" } });
+    try ctx.expectSentResult(.{ .sessionId = "SID-2" }, .{ .id = 3, .session_id = "BSID-1" });
+    if (outside) {
+        try ctx.processMessage(.{ .id = 4, .method = "Target.attachToTarget", .params = .{ .targetId = "TID-FS-0000000" } });
+        try ctx.expectSentResult(.{ .sessionId = "SID-3" }, .{ .id = 4 });
+    }
+    const sessions: []const []const u8 = if (outside) &.{ "SID-1", "SID-2", "SID-3" } else &.{ "SID-1", "SID-2" };
+    for (sessions, 10..) |session_id, cmd_id| {
+        try sendOn(ctx, @intCast(cmd_id), session_id, "Fetch.enable", .{ .patterns = .{.{ .urlPattern = "*/xhr", .requestStage = "Response" }} });
+    }
+    return bc;
+}
+
+// Chrome: a browser session's detach ends every session attached through it.
+// A response paused at SID-1 moves on as if SID-1 had continued it, but to no
+// other session of that browser session: SID-2 is going too.
+test "cdp.Fetch: a browser session's detach hands a paused request to none of its sessions" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try browserScopeSessions(&ctx, false);
+
+    var probe: ResponseStageProbe = .{};
+    defer probe.deinit();
+    try startUntilPausedOrSettled(&probe, bc, "http://127.0.0.1:9582/xhr");
+    try ctx.processMessage(.{ .id = 20, .method = "Target.detachFromTarget", .params = .{ .sessionId = "BSID-1" } });
+    try std.testing.expectEqualStrings("ok", try replyOutcome(&ctx, 20));
+    try expectFetchEvents(&ctx,
+        \\SID-1 requestPaused INT-0000000001 200
+        \\
+    );
+
+    try probe.tickUntilSettled(bc);
+    try testing.expect(probe.done);
+    try testing.expectEqualSlices(u8, repeat("1234567890", 10), probe.body.items);
+    try testing.expectEqual(0, bc.cdp.browser.http_client.intercepted);
+}
+
+// The same, with SID-3 on the root intercepting too: as in Chrome, the
+// response moves past SID-2 to SID-3.
+test "cdp.Fetch: a browser session's detach hands a paused request to a session outside it" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try browserScopeSessions(&ctx, true);
+
+    var probe: ResponseStageProbe = .{};
+    defer probe.deinit();
+    try startUntilPausedOrSettled(&probe, bc, "http://127.0.0.1:9582/xhr");
+    try ctx.processMessage(.{ .id = 20, .method = "Target.detachFromTarget", .params = .{ .sessionId = "BSID-1" } });
+    try std.testing.expectEqualStrings("ok", try replyOutcome(&ctx, 20));
+    try expectFetchEvents(&ctx,
+        \\SID-1 requestPaused INT-0000000001 200
+        \\SID-3 requestPaused INT-0000000002 200
+        \\
+    );
+    try testing.expectEqual(false, probe.done);
+
+    try sendOn(&ctx, 21, "SID-3", "Fetch.continueResponse", .{ .requestId = "INT-0000000002" });
+    try probe.tickUntilSettled(bc);
+    try testing.expect(probe.done);
+    try testing.expectEqualSlices(u8, repeat("1234567890", 10), probe.body.items);
+    try testing.expectEqual(0, bc.cdp.browser.http_client.intercepted);
+}
+
 // A request the page waits for synchronously: a parser-blocking script or a
 // sync XHR. While it waits, only the commands a sync wait admits run. The
 // session that paused the request lets it go with Fetch.disable or
