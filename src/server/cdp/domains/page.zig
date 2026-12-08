@@ -840,13 +840,13 @@ pub fn frameNavigated(arena: Allocator, target: *CDP.Target, event: *const Notif
             is_root_frame,
         );
     }
-    // The target's sessions, in attach order. As in Chrome, their init scripts
-    // run in that order, each session's in the order it added them. A script
-    // can start a sync wait in which a session detaches. Phase 1 of a detach
-    // frees nothing, so this list stays valid while the scripts run.
+    // The target's sessions with Page on, in attach order. As in Chrome, their
+    // init scripts run in that order, each session's in the order it added
+    // them. A script can start a sync wait in which a session detaches. Phase 1
+    // of a detach frees nothing, so this list stays valid while the scripts run.
     var sessions: std.ArrayList(*CDP.BrowserContext.AttachedSession) = .empty;
     for (target.bc.attached_sessions.values()) |attached| {
-        if (attached.target == target) {
+        if (attached.target == target and attached.domains.contains(.page)) {
             try sessions.append(arena, attached);
         }
     }
@@ -1743,6 +1743,7 @@ test "cdp.frame: a worldName preload script seeds every frame" {
     const root = target.mainFrame() orelse unreachable;
     const child = root.child_frames.items[0];
 
+    try ctx.processMessage(.{ .id = 29, .method = "Page.enable" });
     try ctx.processMessage(.{ .id = 30, .method = "Runtime.enable", .sessionId = "SID-X" });
     try ctx.processMessage(.{ .id = 31, .method = "Page.addScriptToEvaluateOnNewDocument", .params = .{
         .source = "globalThis.__seeded = 'yes';",
@@ -3682,6 +3683,8 @@ test "cdp.page: init scripts run per session in attach order and stop when their
     defer ctx.deinit();
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-IS", .session_id = "SID-A", .target_id = "TID-IS-0000000".*, .url = "hi.html" });
     _ = try bc.attachSession(try testing.firstTarget(bc), "SID-B", null);
+    try ctx.processMessage(.{ .id = 20, .method = "Page.enable", .sessionId = "SID-A" });
+    try ctx.processMessage(.{ .id = 21, .method = "Page.enable", .sessionId = "SID-B" });
     try ctx.processMessage(.{ .id = 1, .method = "Page.addScriptToEvaluateOnNewDocument", .sessionId = "SID-B", .params = .{ .source = orderScript("b1") } });
     try ctx.processMessage(.{ .id = 2, .method = "Page.addScriptToEvaluateOnNewDocument", .sessionId = "SID-A", .params = .{ .source = orderScript("a1") } });
     try ctx.processMessage(.{ .id = 3, .method = "Page.addScriptToEvaluateOnNewDocument", .sessionId = "SID-B", .params = .{ .source = orderScript("b2") } });
@@ -3697,12 +3700,35 @@ test "cdp.page: init scripts run per session in attach order and stop when their
     try expectInitScripts(&ctx, bc, 7, "a1,a2");
 }
 
+// As in Chrome: a session's init scripts run only while that session has Page
+// on. Page.disable keeps them, and they run again after Page.enable.
+test "cdp.page: a session's init scripts run only while it has Page enabled" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-IG", .session_id = "SID-A", .target_id = "TID-IG-0000000".*, .url = "hi.html" });
+    _ = try bc.attachSession(try testing.firstTarget(bc), "SID-B", null);
+    try ctx.processMessage(.{ .id = 1, .method = "Page.enable", .sessionId = "SID-B" });
+    try ctx.processMessage(.{ .id = 2, .method = "Page.addScriptToEvaluateOnNewDocument", .sessionId = "SID-A", .params = .{ .source = orderScript("a1") } });
+    try expectInitScripts(&ctx, bc, 3, "undefined");
+
+    try ctx.processMessage(.{ .id = 4, .method = "Page.enable", .sessionId = "SID-A" });
+    try expectInitScripts(&ctx, bc, 5, "a1");
+
+    try ctx.processMessage(.{ .id = 6, .method = "Page.disable", .sessionId = "SID-A" });
+    try expectInitScripts(&ctx, bc, 7, "undefined");
+
+    try ctx.processMessage(.{ .id = 8, .method = "Page.enable", .sessionId = "SID-A" });
+    try expectInitScripts(&ctx, bc, 9, "a1");
+}
+
 // As in Chrome: an identifier names one of the caller's own scripts.
 test "cdp.page: a session removes only its own init scripts" {
     var ctx = try testing.context();
     defer ctx.deinit();
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-IR", .session_id = "SID-A", .target_id = "TID-IR-0000000".*, .url = "hi.html" });
     _ = try bc.attachSession(try testing.firstTarget(bc), "SID-B", null);
+    try ctx.processMessage(.{ .id = 20, .method = "Page.enable", .sessionId = "SID-A" });
+    try ctx.processMessage(.{ .id = 21, .method = "Page.enable", .sessionId = "SID-B" });
     try ctx.processMessage(.{ .id = 1, .method = "Page.addScriptToEvaluateOnNewDocument", .sessionId = "SID-A", .params = .{ .source = orderScript("a1") } });
     try ctx.processMessage(.{ .id = 2, .method = "Page.addScriptToEvaluateOnNewDocument", .sessionId = "SID-A", .params = .{ .source = orderScript("a2") } });
     try ctx.processMessage(.{ .id = 3, .method = "Page.addScriptToEvaluateOnNewDocument", .sessionId = "SID-B", .params = .{ .source = orderScript("b1") } });
@@ -3741,6 +3767,8 @@ test "cdp.page: a session that detaches during its own init script runs no more 
     const target = try testing.firstTarget(bc);
     _ = try bc.attachSession(target, "SID-A", null);
     _ = try bc.attachSession(target, "SID-B", null);
+    try ctx.processMessage(.{ .id = 20, .method = "Page.enable", .sessionId = "SID-A" });
+    try ctx.processMessage(.{ .id = 21, .method = "Page.enable", .sessionId = "SID-B" });
     const sync_xhr = orderScript("a1") ++
         \\ const x = new XMLHttpRequest();
         \\ x.open('GET', 'http://127.0.0.1:9582/xhr', false);

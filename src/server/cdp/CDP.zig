@@ -476,8 +476,9 @@ pub const BrowserContext = struct {
         // Network.setExtraHTTPHeaders. They apply while the session has
         // Network on. Each name and value is its own allocation.
         extra_headers: std.ArrayList(HttpClient.Header) = .empty,
-        // Page.addScriptToEvaluateOnNewDocument, in the order added. As in
-        // Chrome, each session numbers its own from 1.
+        // Page.addScriptToEvaluateOnNewDocument, in the order added. They run
+        // while the session has Page on. As in Chrome, each session numbers
+        // its own from 1.
         scripts_on_new_document: std.ArrayList(ScriptOnNewDocument) = .empty,
         next_script_id: u32 = 1,
         // Detached: no lookup finds it and nothing is sent on it. It waits
