@@ -92,11 +92,17 @@ next_client_id: Inbox.ClientId,
 // it.
 extra_links: usize,
 
-// HTTP sessions by id, what /session/{id} resolves. Sized to the pool at
-// init, so no allocation per request.
+// Workers a URL resolves, by id: WebDriver HTTP sessions (/session/{id}) and
+// shared CDP browsers (/devtools/browser/{id}). Sized to the pool at init, so
+// no allocation per request.
 sessions: std.AutoHashMapUnmanaged([36]u8, *Worker),
 
-// HTTP sessions with no link, ordered by deadline: every deadline is
+// Where a shared CDP browser's id comes from (POST /devtools/browser). A test
+// swaps in an Io whose entropy fails.
+entropy: std.Io,
+
+// HTTP sessions and shared CDP browsers with no link, ordered by deadline:
+// every deadline is
 // now + session_timeout_ms, so appending keeps the order (the same trick
 // as http_connections), reaping pops the head and the wait timeout is a
 // head read.
@@ -129,6 +135,10 @@ request_arena: std.heap.ArenaAllocator,
 
 // ws://host:port/session/ — what POST /session advertises, the id goes on the end
 bidi_session_url: []const u8,
+
+// ws://host:port/devtools/browser/ — what POST /devtools/browser answers, the
+// id goes on the end
+cdp_browser_url: []const u8,
 
 json_version_response: []const u8,
 
@@ -171,6 +181,9 @@ pub fn init(app: *App, address: Address) !*Server {
     const bidi_session_url = try allocator.print("{s}session/", .{ws_url});
     errdefer allocator.free(bidi_session_url);
 
+    const cdp_browser_url = try allocator.print("{s}devtools/browser/", .{ws_url});
+    errdefer allocator.free(cdp_browser_url);
+
     switch (address) {
         .ip => log.note(.note, "server running", .{
             .address = try sys_net.boundAddress(listener),
@@ -204,8 +217,7 @@ pub fn init(app: *App, address: Address) !*Server {
     errdefer worker_pool.deinit(allocator);
 
     var sessions: std.AutoHashMapUnmanaged([36]u8, *Worker) = .empty;
-    if ((comptime lp.IS_TEST) or protocols.webdriver) {
-        // only used for http sessions
+    if ((comptime lp.IS_TEST) or protocols.webdriver or protocols.cdp) {
         try sessions.ensureTotalCapacity(allocator, config.maxConnections());
     }
     errdefer sessions.deinit(allocator);
@@ -226,12 +238,14 @@ pub fn init(app: *App, address: Address) !*Server {
         .http_connection_pool = http_connection_pool,
         .json_version_response = json_version_response,
         .bidi_session_url = bidi_session_url,
+        .cdp_browser_url = cdp_browser_url,
         .max_connections = max_connections,
         .workers = .{},
         .worker_pool = worker_pool,
         .next_client_id = 1,
         .extra_links = 0,
         .sessions = sessions,
+        .entropy = lp.io,
         .idle_sessions = .{},
         .session_timeout_ms = config.httpSessionTimeout(),
         .worker_mutex = .init,
@@ -310,6 +324,7 @@ pub fn deinit(self: *Server) void {
     self.http_connection_pool.deinit();
     allocator.free(self.json_version_response);
     allocator.free(self.bidi_session_url);
+    allocator.free(self.cdp_browser_url);
     closeListener(self.listener, self.unix_path);
     self.io_engine.deinit();
     allocator.destroy(self);
@@ -591,7 +606,6 @@ pub fn spawnWorker(self: *Server, protocol: Driver.Protocol, origin: Worker.Orig
     };
     self.workers.append(&worker.node);
     if (origin == .session) {
-        lp.assert(self.protocols.webdriver, "spawnWorker session without webdriver", .{});
         // because we sized self.sessions to config.maxConnections()
         self.sessions.putAssumeCapacityNoClobber(origin.session.id, worker);
     }
@@ -610,12 +624,14 @@ pub fn spawnWorker(self: *Server, protocol: Driver.Protocol, origin: Worker.Orig
     return worker;
 }
 
-// Find an HTTP session by ID
-pub fn findSession(self: *Server, id: *const [36]u8) ?*Worker {
-    return self.sessions.get(id.*);
+// Find an HTTP session (.bidi) or a shared CDP browser (.cdp) by ID. Each
+// route resolves only its own kind.
+pub fn findSession(self: *Server, id: *const [36]u8, protocol: Driver.Protocol) ?*Worker {
+    const worker = self.sessions.get(id.*) orelse return null;
+    return if (worker.protocol == protocol) worker else null;
 }
 
-// Ends an HTTP session: DELETE /session/{id}, or the idle reaper.
+// Ends an HTTP session or a shared CDP browser: DELETE, or the idle reaper.
 pub fn quitSession(self: *Server, worker: *Worker) void {
     self.forgetSession(worker);
     self.push(worker, Inbox.no_client, .quit);
@@ -758,10 +774,17 @@ fn attachWorker(self: *Server, worker: *Worker, driver: Driver, link: ?*Link, no
     }
 }
 
-// A HTTP session without a link: the reaper's clock starts.
+// A HTTP session or shared CDP browser without a link: the reaper's clock
+// starts.
 fn markIdle(self: *Server, worker: *Worker, now: u64) void {
     if (worker.session_id == null) {
         // ending already (or never a HTTP session)
+        return;
+    }
+
+    if (worker.deadline != null) {
+        // already running: a shared browser's starts at its last drop
+        // (lastClientLeft), before the worker hands the link back
         return;
     }
 
@@ -776,7 +799,6 @@ fn markIdle(self: *Server, worker: *Worker, now: u64) void {
         return;
     };
 
-    lp.assert(worker.deadline == null, "Server.markIdle idle", .{});
     worker.deadline = now + timeout;
     self.idle_sessions.append(&worker.idle_node);
 }
@@ -850,11 +872,11 @@ fn dropWebSocket(self: *Server, link: *Link, err: ?anyerror, notify: bool) void 
     // for this link
     self.unmonitorLink(link);
 
+    const worker = link.worker;
     if (notify) {
         // Some closes the drivers knows about, some it doesn't. But the driver
         // is always the final authority on cleanup, so we always inform it of
         // the close.
-        const worker = link.worker;
         self.push(worker, link.client, .{ .disconnect = err });
         if (worker.driver) |driver| {
             if (driver.connectionScoped()) {
@@ -864,6 +886,22 @@ fn dropWebSocket(self: *Server, link: *Link, err: ?anyerror, notify: bool) void 
             }
         }
     }
+
+    if (worker.protocol == .cdp and worker.session_id != null and !worker.hasPolledLink()) {
+        self.lastClientLeft(worker);
+    }
+}
+
+// A shared CDP browser's last client is gone. The clock starts now, not when
+// the worker hands the link back: a worker stuck in page JS would never do
+// that, and would never be reaped. Its pages keep running until then.
+fn lastClientLeft(self: *Server, worker: *Worker) void {
+    if (worker.close_on_last_disconnect) {
+        // decided here on the loop, so no join can race it: one before this
+        // got 503, one after gets 404
+        return self.quitSession(worker);
+    }
+    self.markIdle(worker, lp.datetime.milliTimestamp(.boot));
 }
 
 fn beginShutdown(self: *Server) void {
@@ -898,7 +936,8 @@ fn reapSessions(self: *Server, now: u64) void {
             // ordered by deadline: none after this one is due either
             return;
         }
-        log.info(.serve, "session timeout", .{ .id = &worker.session_id.? });
+        // the id is a bearer secret: enough of it to tell sessions apart
+        log.info(.serve, "session timeout", .{ .id = worker.session_id.?[0..8] });
         lp.metrics.serve_session_timeouts.incr();
         self.quitSession(worker);
     }
@@ -1338,18 +1377,26 @@ pub const Worker = struct {
     driver: ?Driver = null,
 
     // The WebSocket connections, of Link.server_node, from the loop taking
-    // one until the worker hands it back. Empty for an HTTP session between
-    // connections. At most one today: a CDP worker is born with its link and
-    // refuses another (Driver.onLink), and an HTTP session takes a new one
-    // only once the last is back (http.upgradeSession).
+    // one until the worker hands it back. Empty for an HTTP session or a
+    // shared CDP browser between connections. At most one today: a private
+    // CDP worker is born with its link and refuses another (Driver.onLink),
+    // an HTTP session takes a new one only once the last is back
+    // (http.upgradeSession), and a shared CDP browser takes CDP.MAX_CLIENTS
+    // (http.joinBrowser).
     links: DoublyLinkedList = .{},
 
-    // HTTP WebDriver session id, null for cdp and bidi-only workers.
+    // The id /session/{id} (HTTP WebDriver) or /devtools/browser/{id} (a
+    // shared CDP browser) resolves. Null for private CDP and bidi-only
+    // workers, and once the id stops resolving.
     session_id: ?[36]u8 = null,
 
-    // A HTTP session without a link is reaped at this time, and threads
-    // `idle_sessions` until then. Null while a link is attached (TCP
-    // keepalive covers a dead peer then).
+    // A shared CDP browser ends when its last client leaves
+    // (POST /devtools/browser {"closeOnLastDisconnect": true}).
+    close_on_last_disconnect: bool = false,
+
+    // A HTTP session or shared CDP browser without a link is reaped at this
+    // time, and threads `idle_sessions` until then. Null while a link is
+    // attached (TCP keepalive covers a dead peer then).
     deadline: ?u64 = null,
     idle_node: DoublyLinkedList.Node = .{},
 
@@ -1397,15 +1444,17 @@ pub const Worker = struct {
         }
     };
 
-    // What a worker is born from: the upgraded socket, or an HTTP session
-    // whose websocket, if any, comes later (see attachConnection).
+    // What a worker is born from: the upgraded socket, or an id (an HTTP
+    // session, a shared CDP browser) whose websockets, if any, come later
+    // (see attachConnection).
     pub const Origin = union(enum) {
         socket: posix.socket_t,
         session: Session,
 
         pub const Session = struct {
             id: [36]u8,
-            accept_insecure_certs: bool,
+            // WebDriver only
+            accept_insecure_certs: bool = false,
         };
     };
 
@@ -1417,6 +1466,18 @@ pub const Worker = struct {
         while (node) |n| : (node = n.next) {
             const link: *const Link = @fieldParentPtr("server_node", n);
             if (link.monitored == false) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Loop. Whether the loop still reads one of its links.
+    fn hasPolledLink(self: *const Worker) bool {
+        var node = self.links.first;
+        while (node) |n| : (node = n.next) {
+            const link: *const Link = @fieldParentPtr("server_node", n);
+            if (link.monitored) {
                 return true;
             }
         }
@@ -1453,20 +1514,24 @@ pub const Worker = struct {
         const allocator = server.app.allocator;
         switch (self.protocol) {
             .cdp => {
-                // only WebDriver has HTTP sessions
-                const socket = switch (origin) {
+                // GET / makes a private browser for the socket. A shared one
+                // (POST /devtools/browser) starts with no client: they join
+                // by URL (Driver.onLink).
+                const socket: ?posix.socket_t = switch (origin) {
                     .socket => |socket| socket,
-                    .session => return error.NoSocket,
+                    .session => null,
                 };
                 const cdp = allocator.create(CDP) catch |err| {
                     // init didn't get to own the socket
-                    sys_net.close(socket);
+                    if (socket) |s| {
+                        sys_net.close(s);
+                    }
                     return err;
                 };
                 defer allocator.destroy(cdp);
                 try cdp.init(server.app, socket, &self.inbox);
                 defer cdp.deinit();
-                self.run(.init(.{ .cdp = cdp }, &self.inbox), cdp.connection().link);
+                self.run(.init(.{ .cdp = cdp }, &self.inbox), if (socket == null) null else cdp.connection().link);
             },
             .bidi => {
                 const bidi = allocator.create(BiDi) catch |err| {
@@ -4672,6 +4737,25 @@ test "server: POST /devtools/browser makes a browser a client joins by URL" {
         try testing.expectEqual(200, try reply.status());
         try testing.expectEqual(null, std.mem.find(u8, reply.buf[0..reply.len], &browser.id));
     }
+}
+
+// The id is the browser's only key: without fresh entropy there is no
+// browser, and nothing is started or registered.
+test "server: POST /devtools/browser starts nothing without secure entropy or with a bad body" {
+    testing.expectLog(&.{.serve});
+    var lt = try LoopTest.init();
+    defer lt.deinit();
+
+    lt.server.entropy = std.Io.failing;
+    const reply = try lt.send("POST /devtools/browser HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+    try testing.expectEqual(500, try reply.status());
+    try testing.expectEqual(0, lt.server.worker_pool.live);
+    try testing.expectEqual(0, lt.server.sessions.count());
+
+    lt.server.entropy = lp.io;
+    const bad = try lt.send("POST /devtools/browser HTTP/1.1\r\nContent-Length: 3\r\n\r\n{x}");
+    try testing.expectEqual(400, try bad.status());
+    try testing.expectEqual(0, lt.server.worker_pool.live);
 }
 
 // The pages, their documents and their cookies stay with the browser when its

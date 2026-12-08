@@ -65,10 +65,11 @@ app: *App,
 browser: Browser,
 allocator: Allocator,
 
-// The connections to this browser, in join order. A browser made for a
-// WebSocket has that one (see init).
+// Set by init, never changed. The loop reads it (Driver.connectionScoped).
+kind: Kind,
+
+// The connections to this browser, in join order, live or leaving.
 clients: std.AutoArrayHashMapUnmanaged(Client.Id, *Client) = .empty,
-next_client_id: Client.Id = 1,
 
 session_id_gen: SessionIdGen = .{},
 browser_session_id_gen: BrowserSessionIdGen = .{},
@@ -98,6 +99,17 @@ browser_context_arena: std.heap.ArenaAllocator,
 
 // Files handed out as IO stream handles (Page.printToPDF ReturnAsStream).
 streams: @import("domains/io.zig").Streams,
+
+// A private browser (GET /) is made for one WebSocket and ends with it. A
+// shared one (POST /devtools/browser) starts with no client: clients join it
+// by URL (Driver.onLink) and leave it (CDP.leave), and it ends on DELETE, the
+// idle reaper or shutdown.
+pub const Kind = enum { private, shared };
+
+// The clients a shared browser takes at once (the loop counts a link until
+// the worker hands it back). One: a client can leave and another join, but
+// two can't share the browser yet.
+pub const MAX_CLIENTS = 1;
 
 // What Chrome keeps per scope: a client's root, and each browser session.
 // A page session has no child targets here, so it has no auto-attach, but it
@@ -158,8 +170,8 @@ pub const ScopeRef = struct {
     scope: *Scope,
 };
 
-// Each client's root, then its browser sessions in attach order. Clients in
-// join order.
+// Each live client's root, then its browser sessions in attach order. Clients
+// in join order.
 pub fn scopes(self: *CDP) ScopeIterator {
     return .{ .cdp = self };
 }
@@ -174,7 +186,7 @@ pub const ScopeIterator = struct {
         while (self.client < clients.len) {
             const client = clients[self.client];
             const i = self.index;
-            if (i > client.browser_sessions.items.len) {
+            if (client.state != .live or i > client.browser_sessions.items.len) {
                 self.client += 1;
                 self.index = 0;
                 continue;
@@ -188,12 +200,15 @@ pub const ScopeIterator = struct {
     }
 };
 
-pub fn init(self: *CDP, app: *App, socket: posix.socket_t, inbox: *Inbox) !void {
+// A private browser for `socket`'s WebSocket, which it takes, or a shared one
+// with no client when `socket` is null.
+pub fn init(self: *CDP, app: *App, socket: ?posix.socket_t, inbox: *Inbox) !void {
     const allocator = app.allocator;
     self.* = .{
         .app = app,
         .browser = undefined,
         .allocator = allocator,
+        .kind = if (socket == null) .shared else .private,
         .browser_context = null,
         .message_arena = std.heap.ArenaAllocator.init(allocator),
         .notification_arena = std.heap.ArenaAllocator.init(allocator),
@@ -201,12 +216,14 @@ pub fn init(self: *CDP, app: *App, socket: posix.socket_t, inbox: *Inbox) !void 
         .streams = .{ .allocator = allocator },
     };
 
-    // takes ownership of the socket
-    const link = try Link.create(app, socket, .cdp, inbox);
-    _ = self.addClient(link) catch |err| {
-        link.destroy();
-        return err;
-    };
+    if (socket) |s| {
+        // takes ownership of the socket
+        const link = try Link.create(app, s, .cdp, inbox);
+        _ = self.addClient(link) catch |err| {
+            link.destroy();
+            return err;
+        };
+    }
     errdefer self.deinitClients();
 
     try self.browser.init(app, .{ .env = .{ .with_inspector = true } });
@@ -231,19 +248,78 @@ fn deinitClients(self: *CDP) void {
     self.clients.deinit(self.allocator);
 }
 
-// A connection to this browser. Takes `link` on success.
+// A connection to this browser, numbered by its link. Takes `link` on success.
 pub fn addClient(self: *CDP, link: *Link) !*Client {
     try self.clients.ensureUnusedCapacity(self.allocator, 1);
-    const client = try Client.create(self, self.next_client_id, link);
+    const client = try Client.create(self, link);
     self.clients.putAssumeCapacityNoClobber(client.id, client);
-    self.next_client_id += 1;
     return client;
 }
 
-// The client of the WebSocket this browser was made for (see init).
+// The client of the WebSocket a private browser was made for (see init).
 pub fn connection(self: *const CDP) *Client {
     return self.clients.values()[0];
 }
+
+// Worker thread. A WebSocket the loop hands over: a client joins a shared
+// browser. A private browser has its one connection and takes no other.
+// Returns whether it took the link.
+pub fn join(self: *CDP, link: *Link) bool {
+    if (self.kind == .private) {
+        return false;
+    }
+    _ = self.addClient(link) catch |err| {
+        log.err(.cdp, "join", .{ .err = err });
+        return false;
+    };
+    return true;
+}
+
+// The live client that WebSocket `id` belongs to; null once it left. A
+// message from a client that left is dropped.
+pub fn liveClient(self: *CDP, id: Client.Id) ?*Client {
+    const client = switch (self.kind) {
+        // Its one WebSocket: the loop numbers that link only after the
+        // worker made it, so the client doesn't know the number its messages
+        // carry.
+        .private => self.connection(),
+        .shared => self.clients.get(id) orelse return null,
+    };
+    return if (client.state == .live) client else null;
+}
+
+// Worker thread. WebSocket `id` closed, or its peer went away. A private
+// browser ends with it: returns true. A client of a shared browser leaves,
+// and the browser goes on.
+pub fn disconnect(self: *CDP, id: Client.Id) bool {
+    switch (self.kind) {
+        .private => return true,
+        .shared => {
+            // a client leaves once
+            const client = self.liveClient(id) orelse return false;
+            self.leave(client);
+            return false;
+        },
+    }
+}
+
+// Phase 1 of a client's leave, which frees nothing (see
+// BrowserContext.detachSession for the two phases), so it runs at once even
+// inside a sync wait or under the client's own command. The client's scopes
+// end, its debugger waits are released, its sessions detach and hand on the
+// requests paused at them, and the download behavior it set goes back to
+// deny, as in Chrome. Nothing more is sent to it. Phase 2, CDP.reap, hands
+// its link back to the loop and frees it.
+pub fn leave(self: *CDP, client: *Client) void {
+    client.state = .leaving;
+    client.root_scope = .{};
+    client.browser_sessions.clearRetainingCapacity();
+    self.reap_due = true;
+    if (self.browser_context) |*bc| {
+        bc.dropClient(client);
+    }
+}
+
 // Called by the Server run loop when readable bytes arrive on the CDP
 // socket. Feeds them through the WS framer and pushes each parsed frame
 // into the worker's inbox. Returns false if a close frame was seen (or a
@@ -256,15 +332,17 @@ pub fn connection(self: *const CDP) *Client {
 // this call (they're owned by the inbox Message which drainInbox
 // frees right after we return), so `c.input`'s string slices stay
 // valid for the duration of dispatch.
-pub fn onMessage(self: *CDP, c: *Inbox.Message.Cdp) anyerror!void {
+pub fn onMessage(self: *CDP, client_id: Client.Id, c: *Inbox.Message.Cdp) anyerror!void {
     // Once a terminate is pending, don't dispatch
     if (self.browser.env.terminatePending()) {
         return;
     }
 
+    // A sync wait pops a client's .disconnect ahead of its earlier commands,
+    // which then find it gone.
+    const client = self.liveClient(client_id) orelse return;
     const arena = &self.message_arena;
     defer self.resetMessageArena();
-    const client = self.connection();
     return self.dispatchParsed(arena.allocator(), client, .{ .client = client }, c.raw, c.input, null);
 }
 
@@ -285,11 +363,11 @@ fn resetMessageArena(self: *CDP) void {
     }
 }
 
-// Phase 2 of a session's end (see BrowserContext.detachSession): frees what
-// ended since the last call. Driver.run calls it between ticks, where no
-// command, notification or sync wait is on the stack. A drain is no such
-// point: LP.waitUntil drains while its command runs, and a sync wait while JS
-// runs.
+// Phase 2 of a session's end (see BrowserContext.detachSession) and of a
+// client's leave (see leave): frees what ended since the last call. Driver.run
+// calls it between ticks, where no command, notification or sync wait is on
+// the stack. A drain is no such point: LP.waitUntil drains while its command
+// runs, and a sync wait while JS runs.
 pub fn reap(self: *CDP) void {
     if (comptime lp.IS_DEBUG) {
         lp.assert(self.command_depth == 0 and self.notification_depth == 0, "CDP.reap nested", .{
@@ -301,8 +379,26 @@ pub fn reap(self: *CDP) void {
         return;
     }
     self.reap_due = false;
+    // First the sessions, which name their client.
     if (self.browser_context) |*bc| {
         bc.reap();
+    }
+    var i: usize = 0;
+    while (i < self.clients.count()) {
+        const client = self.clients.values()[i];
+        if (client.state == .live) {
+            i += 1;
+            continue;
+        }
+        self.clients.orderedRemoveAt(i);
+        if (self.kind == .shared) {
+            // Blocks until the loop has stopped reading it. A private
+            // browser's link goes back with the worker, and its only other
+            // clients are a test's (TestContext.addClient), which no loop
+            // reads.
+            client.link.worker.releaseLink(client.link);
+        }
+        client.destroy();
     }
 }
 
@@ -1067,6 +1163,39 @@ pub const BrowserContext = struct {
                 _ = self.detachSession(attached.id.slice());
             } else {
                 i += 1;
+            }
+        }
+    }
+
+    /// Phase 1 of `client`'s leave, for what it has in the context (see
+    /// CDP.leave): its debugger waits are released and its sessions detach,
+    /// each marked detached before the first hands its paused requests on,
+    /// so none moves to another of them. No event is sent: it is leaving.
+    pub fn dropClient(self: *BrowserContext, client: *const Client) void {
+        for (self.targets.items) |target| {
+            target.releaseDebuggerWaits(.{ .client = client.id });
+        }
+        for (self.attached_sessions.values()) |attached| {
+            if (attached.client == client) {
+                attached.state = .detached;
+            }
+        }
+        var i: usize = 0;
+        while (i < self.attached_sessions.count()) {
+            const attached = self.attached_sessions.values()[i];
+            if (attached.client == client) {
+                _ = self.detachSession(attached.id.slice());
+            } else {
+                i += 1;
+            }
+        }
+        // Set at its root or on one of its browser sessions; a page
+        // session's went with the session.
+        if (self.download_owner) |owner| {
+            if (owner.client == client.id) {
+                self.download_owner = null;
+                self.session.download_behavior = .deny;
+                self.session.download_events_enabled = false;
             }
         }
     }

@@ -26,9 +26,11 @@ const statusCategory = @import("../network/http.zig").statusCategory;
 
 const Server = @import("Server.zig");
 const Driver = @import("Driver.zig");
+const CDP = @import("cdp/CDP.zig");
 const bidi_session = @import("bidi/session.zig");
 const http_command = @import("bidi/http_command.zig");
 const uuidv4 = @import("../id.zig").uuidv4;
+const uuidv4Secure = @import("../id.zig").uuidv4Secure;
 const repeat = @import("../string.zig").repeat;
 
 const log = lp.log;
@@ -110,8 +112,9 @@ pub const Connection = struct {
         body: []const u8,
         headers: Headers,
 
-        // Filled in by the router for /session/{id}[/...] routes; points
-        // into the read buffer like path does.
+        // Filled in by the router for /session/{id}[/...] and
+        // /devtools/browser/{id} routes; points into the read buffer like
+        // path does.
         session_id: ?*const [36]u8 = null,
 
         // valid for handling a single request up to sending the response
@@ -535,6 +538,8 @@ const session_busy_response = errorResponse(429, "Session is releasing its previ
 const method_not_allowed_response = errorResponse(405, "Method not allowed");
 const service_unavailable_response = errorResponse(503, "Too many connections");
 const internal_error_response = errorResponse(500, "Internal server error");
+const invalid_body_response = errorResponse(400, "Invalid JSON body");
+const empty_json_object_response = staticResponse(.{ .status = "200 OK", .body = "{}", .content_type = "application/json; charset=UTF-8" });
 const empty_json_list_response = staticResponse(.{ .status = "200 OK", .body = "[]", .content_type = "application/json; charset=UTF-8" });
 // WebDriver's discovery endpoint; `ready` is whether a new session can be
 // created, which the bootstrap never refuses.
@@ -578,6 +583,7 @@ const routes = [_]Route{
     .{ .method = .GET, .path = "/json/list", .gate = .cdp, .handler = serveJSONList },
     .{ .method = .GET, .path = "/json", .gate = .cdp, .handler = serveJSONList },
     .{ .method = .GET, .path = "/json/protocol", .gate = .cdp, .handler = serveJSONProtocol },
+    .{ .method = .POST, .path = "/devtools/browser", .gate = .cdp, .handler = newBrowser },
     // /session is the path Firefox advertises its BiDi endpoint on
     .{ .method = .GET, .path = "/session", .gate = .webdriver, .handler = upgradeBiDi },
     .{ .method = .POST, .path = "/session", .gate = .webdriver, .handler = newSession },
@@ -594,6 +600,15 @@ const session_routes = [_]Route{
 const SESSION_PREFIX = "/session/";
 
 const SESSION_ID_LEN = 36;
+
+// /devtools/browser/{id}, Chrome's path for its browser endpoint, so drivers
+// take the URL as is. Nothing goes under it.
+const browser_routes = [_]Route{
+    .{ .method = .GET, .path = "", .handler = joinBrowser },
+    .{ .method = .DELETE, .path = "", .handler = deleteBrowser },
+};
+
+const BROWSER_PREFIX = "/devtools/browser/";
 
 fn serveHTTP(server: *Server, conn: *Connection, req: *Connection.Request) !Served {
     if (server.unix_path == null) {
@@ -618,6 +633,14 @@ fn serveHTTP(server: *Server, conn: *Connection, req: *Connection.Request) !Serv
             return dispatch(server, &session_routes, conn, req, tail);
         }
         return serveSessionCommand(server, conn, req, tail);
+    }
+    if (std.mem.startsWith(u8, path, BROWSER_PREFIX)) {
+        // a malformed id is as unknown as any other
+        if (!server.protocols.cdp or path.len != BROWSER_PREFIX.len + SESSION_ID_LEN) {
+            return serveNotFound(server, conn, req);
+        }
+        req.session_id = path[BROWSER_PREFIX.len..][0..SESSION_ID_LEN];
+        return dispatch(server, &browser_routes, conn, req, "");
     }
     return dispatch(server, &routes, conn, req, path);
 }
@@ -871,7 +894,7 @@ fn newSession(server: *Server, conn: *Connection, req: *Connection.Request) !Ser
 
 // GET /session/ID  (webdriver (upgrade to bidi))
 fn upgradeSession(server: *Server, conn: *Connection, req: *Connection.Request) !Served {
-    const worker = server.findSession(req.session_id.?) orelse {
+    const worker = server.findSession(req.session_id.?, .bidi) orelse {
         return serveNotFound(server, conn, req);
     };
 
@@ -891,7 +914,7 @@ fn upgradeSession(server: *Server, conn: *Connection, req: *Connection.Request) 
 
 // DELETE /session/ID (webdriver)
 fn deleteSession(server: *Server, conn: *Connection, req: *Connection.Request) !Served {
-    const worker = server.findSession(req.session_id.?) orelse {
+    const worker = server.findSession(req.session_id.?, .bidi) orelse {
         return serveNoSuchSession(server, conn, req);
     };
     server.quitSession(worker);
@@ -900,7 +923,7 @@ fn deleteSession(server: *Server, conn: *Connection, req: *Connection.Request) !
 
 // /session/ID/... (webdriver): parsed here, answered by the session's worker.
 fn serveSessionCommand(server: *Server, conn: *Connection, req: *Connection.Request, path: []const u8) !Served {
-    const worker = server.findSession(req.session_id.?) orelse {
+    const worker = server.findSession(req.session_id.?, .bidi) orelse {
         return serveNoSuchSession(server, conn, req);
     };
     if (worker.http_request != null) {
@@ -926,6 +949,76 @@ fn serveCommandInProgress(server: *Server, conn: *Connection, req: *const Connec
 
 fn serveNoSuchSession(server: *Server, conn: *Connection, req: *const Connection.Request) !Served {
     return serveWebDriverError(server, conn, req, "invalid session id", "no such session");
+}
+
+// POST /devtools/browser (cdp): a browser clients join by URL and that
+// outlives each of them. The answer is the only place its id appears.
+fn newBrowser(server: *Server, conn: *Connection, req: *Connection.Request) !Served {
+    // No CORS preflight guards a POST, so a web page could otherwise fill
+    // the worker pool. The upgrade checks it for GET.
+    try checkOrigin(&req.headers, server.remote_allow_origins);
+
+    const Body = struct { closeOnLastDisconnect: bool = false };
+    const body: Body = if (req.body.len == 0) .{} else std.json.parseFromSliceLeaky(Body, req.arena, req.body, .{
+        .ignore_unknown_fields = true,
+    }) catch {
+        return serveHTTPResponse(server, conn, req, .{ .static = invalid_body_response });
+    };
+
+    if (server.worker_pool.isFull()) {
+        lp.metrics.serve_connection_limit.incr();
+        return serveHTTPResponse(server, conn, req, .{ .static = service_unavailable_response });
+    }
+
+    // The id is the browser's only key, so it takes fresh entropy or nothing.
+    var id: [36]u8 = undefined;
+    uuidv4Secure(server.entropy, &id) catch |err| {
+        log.err(.serve, "browser id", .{ .err = err });
+        return serveHTTPResponse(server, conn, req, .{ .static = internal_error_response });
+    };
+
+    const worker = server.spawnWorker(.cdp, .{ .session = .{ .id = id } }) catch |err| {
+        log.err(.serve, "worker spawn", .{ .err = err });
+        return serveHTTPResponse(server, conn, req, .{ .static = internal_error_response });
+    };
+    // The client never learns the id if we fail to answer (e.g. it hung up),
+    // so nothing would ever DELETE this browser.
+    errdefer server.quitSession(worker);
+    worker.close_on_last_disconnect = body.closeOnLastDisconnect;
+
+    const writer = try beginBody(server);
+    try std.json.Stringify.value(.{
+        .browserId = &id,
+        .webSocketDebuggerUrl = try req.arena.print("{s}{s}", .{ server.cdp_browser_url, &id }),
+    }, .{}, writer);
+    return serveDynamicHTTPResponse(server, conn, req, .ok, JSON_CONTENT_TYPE);
+}
+
+// GET /devtools/browser/{id} (cdp): the upgraded socket joins that browser.
+fn joinBrowser(server: *Server, conn: *Connection, req: *Connection.Request) !Served {
+    // before the lookup, so a disallowed page learns nothing about ids
+    try checkOrigin(&req.headers, server.remote_allow_origins);
+    const worker = server.findSession(req.session_id.?, .cdp) orelse {
+        return serveNotFound(server, conn, req);
+    };
+    if (worker.links.len() >= CDP.MAX_CLIENTS) {
+        // That includes a link the worker hasn't handed back yet: a client
+        // that rejoins at once can get this, and retries.
+        lp.metrics.serve_connection_limit.incr();
+        return serveHTTPResponse(server, conn, req, .{ .static = service_unavailable_response });
+    }
+    return upgrade(server, conn, req, .{ .attach = worker });
+}
+
+// DELETE /devtools/browser/{id} (cdp): ends that browser. Its clients get a
+// close frame, and the id stops resolving at once.
+fn deleteBrowser(server: *Server, conn: *Connection, req: *Connection.Request) !Served {
+    try checkOrigin(&req.headers, server.remote_allow_origins);
+    const worker = server.findSession(req.session_id.?, .cdp) orelse {
+        return serveNotFound(server, conn, req);
+    };
+    server.quitSession(worker);
+    return serveHTTPResponse(server, conn, req, .{ .static = empty_json_object_response });
 }
 
 // CDP or Bidi directly creating a Worker from an websocket upgrade

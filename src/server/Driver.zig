@@ -69,8 +69,18 @@ pub fn init(impl: Impl, inbox: *Inbox) Driver {
 // server loop. Whether losing the link ends the worker.
 pub fn connectionScoped(self: *const Driver) bool {
     return switch (self.impl) {
-        .cdp => true, // always true for CDP; CDP is WebSocket only
+        .cdp => |cdp| cdp.kind == .private, // a shared browser outlives its clients
         .bidi => |bidi| bidi.mode == .bidi_only, // depends if this is BiDi-only WebDriver session
+    };
+}
+
+// Worker thread. Whether a queued close or disconnect interrupts a sync wait.
+// It does unless the browser is shared: a client's leave then runs at once
+// inside the wait (CDP.leave) and hands on the request the page waits for.
+pub fn closeInterruptsSyncWait(self: *const Driver) bool {
+    return switch (self.impl) {
+        .cdp => |cdp| cdp.kind == .private,
+        .bidi => true,
     };
 }
 
@@ -87,25 +97,44 @@ pub fn wakeup(self: *const Driver) void {
     };
 }
 
-// Worker thread. Note that (for bidi at least) the link can come and go
-fn link(self: *const Driver) ?*Link {
+// Worker thread. The link of WebSocket `client`, while its client is live.
+// Note that (for bidi at least) the link can come and go
+fn link(self: *const Driver, client: Inbox.ClientId) ?*Link {
     return switch (self.impl) {
-        .cdp => |cdp| cdp.connection().link,
+        .cdp => |cdp| (cdp.liveClient(client) orelse return null).link,
         .bidi => |bidi| bidi.link,
     };
+}
+
+// Worker thread. Sends `frame` on every live link, best effort.
+fn sendAll(self: *const Driver, frame: []const u8) void {
+    switch (self.impl) {
+        .cdp => |cdp| for (cdp.clients.values()) |client| {
+            if (client.state == .live) {
+                client.link.send(frame) catch |err| {
+                    log.debug(self.scope, "close frame", .{ .err = err });
+                };
+            }
+        },
+        .bidi => |bidi| if (bidi.link) |l| {
+            l.send(frame) catch |err| {
+                log.debug(self.scope, "close frame", .{ .err = err });
+            };
+        },
+    }
 }
 
 // Worker thread. We're processing messages from the inbox.
 pub fn onMessage(self: *const Driver, msg: *Inbox.Message) anyerror!void {
     return switch (self.impl) {
-        .cdp => |cdp| cdp.onMessage(&msg.payload.cdp),
+        .cdp => |cdp| cdp.onMessage(msg.client, &msg.payload.cdp),
         .bidi => |bidi| bidi.onMessage(&msg.payload.bidi),
     };
 }
 
 // Worker Thread. We're processing messages from the inbox.
-pub fn onPing(self: *const Driver, body: []const u8) void {
-    const l = self.link() orelse return;
+pub fn onPing(self: *const Driver, client: Inbox.ClientId, body: []const u8) void {
+    const l = self.link(client) orelse return;
     l.sendPong(body) catch |err| {
         log.debug(self.scope, "pong", .{ .err = err });
     };
@@ -115,8 +144,8 @@ pub fn onPing(self: *const Driver, body: []const u8) void {
 pub fn onLink(self: *const Driver, l: *Link) void {
     const adopted = switch (self.impl) {
         .bidi => |bidi| bidi.adoptLink(l),
-        // a CDP worker is born with its link and never takes another
-        .cdp => false,
+        // a client joins a shared browser; a private one has its link
+        .cdp => |cdp| cdp.join(l),
     };
     if (adopted == false) {
         log.err(self.scope, "unexpected link", .{});
@@ -138,41 +167,37 @@ pub fn onHttp(self: *const Driver, command: http_command.Command) void {
     }
 }
 
-// Worker Thread. The websocket is closing. Should we kill the worker? That's
-// up to the implementation (hint: for CDP, it's always "yes" and for WebDriver
-// it's "yes" for a BiDi-only session)
-pub fn onClose(self: *const Driver) bool {
-    if (self.link()) |l| {
+// Worker Thread. WebSocket `client` is closing. Should we kill the worker?
+// That's up to the implementation (hint: for CDP, it's "yes" for a private
+// browser and for WebDriver it's "yes" for a BiDi-only session)
+pub fn onClose(self: *const Driver, client: Inbox.ClientId) bool {
+    if (self.link(client)) |l| {
         l.send(&WS.CLOSE_NORMAL) catch |err| {
             log.debug(self.scope, "close reply", .{ .err = err });
         };
     }
-    return self.onDisconnect(null);
+    return self.onDisconnect(client, null);
 }
 
-// Worker Thread. Unlike onClose, this is an unconditional termination.
-// (Currently only comes from WebDriver endpoints (HTTP or WS))
+// Worker Thread. Unlike onClose, this is an unconditional termination:
+// DELETE /session/{id}, DELETE /devtools/browser/{id}, or the idle reaper.
 pub fn onQuit(self: *const Driver) void {
-    if (self.link()) |l| {
-        l.send(&WS.CLOSE_NORMAL) catch |err| {
-            log.debug(self.scope, "quit close", .{ .err = err });
-        };
-    }
+    self.sendAll(&WS.CLOSE_NORMAL);
     log.info(self.scope, "session ended", .{});
 }
 
 // Worker Thread. Returns true when the worker is done.
-pub fn onDisconnect(self: *const Driver, err: ?anyerror) bool {
+pub fn onDisconnect(self: *const Driver, client: Inbox.ClientId, err: ?anyerror) bool {
     if (err) |e| {
         if (WS.errorReply(e)) |close_frame| {
-            if (self.link()) |l| {
+            if (self.link(client)) |l| {
                 l.send(close_frame) catch {};
             }
         }
     }
     log.info(self.scope, "disconnect", .{ .err = err });
     return switch (self.impl) {
-        .cdp => true,
+        .cdp => |cdp| cdp.disconnect(client),
         .bidi => |bidi| bidi.onLinkGone(),
     };
 }
@@ -225,13 +250,9 @@ fn tick(self: *const Driver) !bool {
         // Anything else means someone decided this browser must die (e.g.
         // shutdown, or the heap limit was reached).
         log.warn(self.scope, "closing connection", .{ .reason = "pending terminate" });
-        // The worker thread is the sole writer of this socket, so sending
+        // The worker thread is the sole writer of its sockets, so sending
         // the close frame here can't interleave with another write.
-        if (self.link()) |l| {
-            l.send(&WS.CLOSE_GOING_AWAY) catch |err| {
-                log.debug(self.scope, "terminate close", .{ .err = err });
-            };
-        }
+        self.sendAll(&WS.CLOSE_GOING_AWAY);
         return false;
     }
 

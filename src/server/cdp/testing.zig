@@ -60,6 +60,9 @@ pub const TestContext = struct {
     client_: ?*CDP.Client = null,
     // The contexts that joined this one's browser.
     joined: std.ArrayList(*TestContext) = .empty,
+    // What the loop would number the next joined link (Link.client). This
+    // context's own client is 0, as a private browser's is.
+    next_client_id: Inbox.ClientId = 1,
 
     pub fn deinit(self: *TestContext) void {
         if (self.cdp_initialized) {
@@ -87,6 +90,9 @@ pub const TestContext = struct {
         try self.joined.append(base.arena_allocator, other);
         // takes other.cdp_socket
         const link = try Link.create(base.test_app, other.cdp_socket, .cdp, &self.inbox);
+        const browser = self.host orelse self;
+        link.client = browser.next_client_id;
+        browser.next_client_id += 1;
         other.client_ = self.cdp().addClient(link) catch |err| {
             link.destroy();
             return err;

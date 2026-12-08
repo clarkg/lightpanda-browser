@@ -22,6 +22,19 @@ const lp = @import("lightpanda");
 pub fn uuidv4(hex: *[36]u8) void {
     var bin: [16]u8 = undefined;
     lp.io.random(&bin);
+    encodeUuidv4(&bin, hex);
+}
+
+// A uuidv4 from fresh OS entropy, with no fallback: an id that grants control
+// of a browser (POST /devtools/browser) must not come from a weak seed, which
+// uuidv4's Io.random may use when secure entropy is unavailable.
+pub fn uuidv4Secure(io: std.Io, hex: *[36]u8) std.Io.RandomSecureError!void {
+    var bin: [16]u8 = undefined;
+    try io.randomSecure(&bin);
+    encodeUuidv4(&bin, hex);
+}
+
+fn encodeUuidv4(bin: *[16]u8, hex: *[36]u8) void {
     bin[6] = (bin[6] & 0x0f) | 0x40;
     bin[8] = (bin[8] & 0x3f) | 0x80;
 
@@ -74,4 +87,9 @@ test "id: uuidv4" {
         try seen.put(allocator, try allocator.dupe(u8, &hex), {});
     }
     try testing.expectEqual(100, seen.count());
+
+    var secure: [36]u8 = undefined;
+    try uuidv4Secure(lp.io, &secure);
+    try expectUUID(secure);
+    try testing.expectError(error.EntropyUnavailable, uuidv4Secure(std.Io.failing, &secure));
 }

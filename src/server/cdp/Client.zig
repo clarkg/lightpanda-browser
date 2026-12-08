@@ -26,19 +26,27 @@ const lp = @import("lightpanda");
 
 const CDP = @import("CDP.zig");
 const Link = @import("../Link.zig");
+const Inbox = @import("../../Inbox.zig");
 
 const log = lp.log;
 
 const Client = @This();
 
-// Never given again in a browser's life, so a record that names a client
-// that left never names a new one.
-pub const Id = u64;
+// Its link's number (Link.client), which the loop never gives again, so a
+// record that names a client that left never names a new one. A private
+// browser's one client is 0: the loop numbers that link only after the worker
+// made it (see CDP.liveClient).
+pub const Id = Inbox.ClientId;
 
 id: Id,
 cdp: *CDP,
 // The worker is its only writer.
 link: *Link,
+
+// Leaving once phase 1 of its leave ran (CDP.leave): nothing more is sent to
+// it, and none of its messages resolve. CDP.reap hands its link back to the
+// loop and frees it.
+state: enum { live, leaving } = .live,
 
 // Target.setAutoAttach and Target.setDiscoverTargets sent with no session.
 // Each browser session has its own (see browser_sessions).
@@ -54,9 +62,9 @@ startup_target: enum { none, attached, closed } = .none,
 browser_sessions: std.ArrayList(CDP.BrowserSession) = .empty,
 
 // Takes `link` on success.
-pub fn create(cdp: *CDP, id: Id, link: *Link) !*Client {
+pub fn create(cdp: *CDP, link: *Link) !*Client {
     const self = try cdp.allocator.create(Client);
-    self.* = .{ .id = id, .cdp = cdp, .link = link };
+    self.* = .{ .id = link.client, .cdp = cdp, .link = link };
     return self;
 }
 
@@ -68,6 +76,9 @@ pub fn destroy(self: *Client) void {
 }
 
 pub fn sendJSON(self: *Client, message: anytype, opts: CDP.SendJSONOpts) !void {
+    if (self.state == .leaving) {
+        return;
+    }
     try self.link.sendJSON(message, .{
         .size_hint = opts.size_hint,
         .stringify = .{ .emit_null_optional_fields = false },
@@ -105,6 +116,9 @@ pub fn ownsSession(self: *const Client, session_id: []const u8) bool {
 // session_id onto it. Second, we're much more client/websocket aware than
 // we should be.
 pub fn sendInspectorMessage(self: *Client, msg: []const u8, session_id: []const u8) !void {
+    if (self.state == .leaving) {
+        return;
+    }
     const allocator = self.link.acquireSendArena();
     defer self.link.releaseSendArena();
 

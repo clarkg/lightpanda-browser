@@ -899,6 +899,43 @@ test "cdp.client: download events go to the client that set the behavior" {
     try ctx.expectSentCount(2);
 }
 
+// Chrome resets the download behavior a connection set when it leaves: the
+// next connection's download writes nothing, and nobody hears of it.
+test "cdp.client: a client's leave resets the download behavior it set" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const download_path = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(download_path);
+
+    const bc = try ctx.loadBrowserContext(.{ .session_id = "SID-DL", .target_id = "TID-00000000DL".* });
+    const b = try ctx.addClient();
+    try b.processMessage(.{ .id = 1, .method = "Target.attachToBrowserTarget" });
+    try b.expectSentResult(.{ .sessionId = "BSID-1" }, .{ .id = 1 });
+    try b.processMessage(.{
+        .id = 2,
+        .method = "Browser.setDownloadBehavior",
+        .sessionId = "BSID-1",
+        .params = .{ .behavior = "allow", .downloadPath = download_path, .eventsEnabled = true },
+    });
+    try b.expectSentResult(null, .{ .id = 2, .session_id = "BSID-1" });
+
+    ctx.cdp().leave(b.client());
+    try testing.expect(bc.download_owner == null);
+    try testing.expectEqual(.deny, bc.session.download_behavior);
+    try testing.expectEqual(false, bc.session.download_events_enabled);
+    ctx.cdp().reap();
+
+    const frame = (try bc.session.createPage()).frame().?;
+    try frame.navigate("http://127.0.0.1:9582/download/report.csv", .{});
+    try testing.waitForPage(bc);
+    try ctx.expectSentCount(0);
+    var it = tmp.dir.iterate();
+    try testing.expectEqual(null, try it.next(testing.io));
+}
+
 test "cdp.browser: reaping a detached session keeps the download behavior a new session with its id set" {
     var ctx = try testing.context();
     defer ctx.deinit();

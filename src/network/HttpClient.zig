@@ -829,14 +829,14 @@ pub fn tickSync(self: *Client, timeout_ms: u32) !void {
 }
 
 fn hasPendingTeardown(self: *Client) bool {
-    const inbox = blk: {
+    const inbox, const close_interrupts = blk: {
         if (comptime lp.IS_TEST) {
-            if (self.test_inbox) |test_inbox| break :blk test_inbox;
+            if (self.test_inbox) |test_inbox| break :blk .{ test_inbox, true };
         }
         const driver = &(self.driver orelse return false);
-        break :blk driver.inbox;
+        break :blk .{ driver.inbox, driver.closeInterruptsSyncWait() };
     };
-    return inbox.contains(isSyncWaitInterrupt);
+    return inbox.contains(if (close_interrupts) isSyncWaitInterrupt else isSharedSyncWaitInterrupt);
 }
 
 // Returns false iff the tick was a no-op. When false is returned, immediately
@@ -1735,7 +1735,7 @@ fn drainInbox(self: *Client, mode: DrainMode) !void {
                 break :blk false;
             },
             .ping => |body| blk: {
-                driver.onPing(body);
+                driver.onPing(msg.client, body);
                 break :blk false;
             },
             .link => |link| blk: {
@@ -1750,8 +1750,8 @@ fn drainInbox(self: *Client, mode: DrainMode) !void {
                 driver.onQuit();
                 break :blk true; // quit always shutsdown
             },
-            .close => driver.onClose(), // close is up to the driver if it shutsdown
-            .disconnect => |err| driver.onDisconnect(err), // same with disconnect
+            .close => driver.onClose(msg.client), // close is up to the driver if it shutsdown
+            .disconnect => |err| driver.onDisconnect(msg.client, err), // same with disconnect
         };
         if (done) {
             self.disconnected = true;
@@ -1833,6 +1833,15 @@ fn isSyncWaitInterrupt(msg: *Inbox.Message) bool {
         .bidi => |b| isBidiTeardownMethod(if (b.input) |input| input.method else null),
         // DELETE /session arrives as .quit.
         .bidi_http => |command| command == .close_window,
+    };
+}
+
+// isSyncWaitInterrupt in a shared CDP browser, where one client's close or
+// disconnect isn't the end: its leave runs inside the wait instead.
+fn isSharedSyncWaitInterrupt(msg: *Inbox.Message) bool {
+    return switch (msg.payload) {
+        .close, .disconnect => false,
+        else => isSyncWaitInterrupt(msg),
     };
 }
 
@@ -5427,6 +5436,26 @@ test "HttpClient: isSyncWaitInterrupt matches BiDi teardown commands" {
     try testing.expectEqual(true, isSyncWaitInterrupt(&close_window));
     var get_title = Inbox.Message{ .arena = test_arena, .payload = .{ .bidi_http = .get_title } };
     try testing.expectEqual(false, isSyncWaitInterrupt(&get_title));
+}
+
+test "HttpClient: in a shared browser only a quit or a teardown method interrupts a sync wait" {
+    const test_arena = try testing.test_app.arena_pool.acquire(.tiny, "HttpClient test");
+    defer test_arena.release();
+
+    // a client's close or disconnect is its leave, which runs inside the wait
+    var close_msg = Inbox.Message{ .arena = test_arena, .payload = .close };
+    try testing.expect(!isSharedSyncWaitInterrupt(&close_msg));
+    var disconnect_msg = Inbox.Message{ .arena = test_arena, .payload = .{ .disconnect = error.Closed } };
+    try testing.expect(!isSharedSyncWaitInterrupt(&disconnect_msg));
+
+    var quit_msg = Inbox.Message{ .arena = test_arena, .payload = .quit };
+    try testing.expect(isSharedSyncWaitInterrupt(&quit_msg));
+    var raw_buf: [16]u8 = undefined;
+    var close_target = Inbox.Message{ .arena = test_arena, .payload = .{ .cdp = .{
+        .raw = &raw_buf,
+        .input = .{ .method = "Target.closeTarget" },
+    } } };
+    try testing.expect(isSharedSyncWaitInterrupt(&close_target));
 }
 
 test "HttpClient: isSyncWaitInterrupt ignores ping and non-teardown CDP methods" {

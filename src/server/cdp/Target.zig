@@ -687,11 +687,14 @@ pub const DebuggerWait = struct {
     pub const Match = union(enum) {
         session: []const u8,
         scope: struct { client: CDP.Client.Id, id: ?[]const u8 },
+        // every wait of a client that left
+        client: CDP.Client.Id,
     };
 
     fn matches(self: *const DebuggerWait, match: Match) bool {
         return switch (match) {
             .session => |id| std.mem.eql(u8, self.session_id.slice(), id),
+            .client => |client| self.client == client,
             .scope => |scope| self.client == scope.client and
                 CDP.optionalEql(if (self.scope_id) |*scope_id| scope_id.slice() else null, scope.id),
         };

@@ -2693,6 +2693,46 @@ test "cdp.client: another client's detach releases no wait" {
     try expectNavigationRuns(target);
 }
 
+// A client's leave (CDP.leave, the first of its two phases): its scopes end,
+// its debugger waits go and its sessions detach, with nothing sent to it.
+// Another client keeps all of its own. CDP.reap then frees the client.
+test "cdp.client: a client's leave detaches its sessions and releases its waits" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    _ = try ctx.loadBrowserContext(.{});
+    const b = try ctx.addClient();
+    try ctx.processMessage(.{ .id = 1, .method = "Target.setAutoAttach", .params = auto_on });
+    try b.processMessage(.{ .id = 1, .method = "Target.setAutoAttach", .params = auto_wait });
+    try b.processMessage(.{ .id = 2, .method = "Target.setDiscoverTargets", .params = .{ .discover = true } });
+
+    try ctx.processMessage(.{ .id = 2, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
+    const cdp = ctx.cdp();
+    const bc = &cdp.browser_context.?;
+    const target = try testing.firstTarget(bc);
+    try ctx.processMessage(.{ .id = 3, .method = "Page.navigate", .sessionId = "SID-1", .params = .{ .url = startup_url } });
+    try testing.expect(try navigationHeld(target));
+    const b_sent = try sentCount(b);
+
+    cdp.leave(b.client());
+    // B's wait went with B, so the page runs, and A gets its reply.
+    try expectNavigationRuns(target);
+    try ctx.expectSentResult(.{ .frameId = &target.target_id.? }, .{ .id = 3, .session_id = "SID-1" });
+    try testing.expectEqual(null, bc.findSession(b.client(), "SID-2"));
+
+    // B's scopes are gone: a new page is A's alone, and B hears of nothing.
+    const a_mark = try sentCount(&ctx);
+    try ctx.processMessage(.{ .id = 4, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
+    try std.testing.expectEqualStrings("root+SID-3", try attachLog(&ctx, a_mark));
+    try ctx.processMessage(.{ .id = 5, .method = "Runtime.evaluate", .sessionId = "SID-1", .params = .{ .expression = "6 * 7" } });
+    try ctx.expectSentResult(.{ .result = .{ .value = 42 } }, .{ .id = 5, .session_id = "SID-1" });
+    try b.expectSentCount(b_sent);
+
+    // Phase 2, with nothing on the stack.
+    try testing.expectEqual(2, cdp.clients.count());
+    cdp.reap();
+    try testing.expectEqual(1, cdp.clients.count());
+}
+
 test "cdp.client: a session's events and inspector replies go to its own client" {
     var ctx = try testing.context();
     defer ctx.deinit();
