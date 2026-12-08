@@ -54,8 +54,10 @@ pub fn processMessage(cmd: *CDP.Command) !void {
 
     switch (action) {
         .runIfWaitingForDebugger => {
-            const target = cmd.target() catch return cmd.sendResult(null, .{});
-            if (target.mainPage()) |page| page.startup = .running;
+            if (cmd.routing_session_id != null) {
+                const target = try cmd.target();
+                if (target.mainPage()) |page| page.startup = .running;
+            }
             return cmd.sendResult(null, .{});
         },
         .enable => return enable(cmd),
