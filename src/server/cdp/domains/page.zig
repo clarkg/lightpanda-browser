@@ -3625,3 +3625,112 @@ fn expectNavigatedWithinDocument(ctx: *testing.TestContext, expected: []const []
     }
     try testing.expectEqual(expected.len, i);
 }
+
+// An init script that pushes `tag` onto window.__order.
+inline fn orderScript(comptime tag: []const u8) []const u8 {
+    return "(window.__order = window.__order || []).push('" ++ tag ++ "');";
+}
+
+// Navigates the first target and checks which init scripts ran on the new
+// document, in order, as window.__order.
+fn expectInitScripts(ctx: *testing.TestContext, bc: *CDP.BrowserContext, msg_id: usize, expected: []const u8) !void {
+    const target = try testing.firstTarget(bc);
+    try ctx.processMessage(.{ .id = msg_id, .method = "Page.navigate", .params = .{ .url = "http://127.0.0.1:9582/src/browser/tests/hi.html" } });
+    var runner = target.session.runner(.{});
+    try runner.waitForFrame(target.frame_id.?, 2000, .{ .until = .done });
+
+    const frame = target.mainFrame() orelse unreachable;
+    var ls: js.Local.Scope = undefined;
+    frame.js.localScope(&ls);
+    defer ls.deinit();
+    try testing.expectEqual(expected, try (try ls.local.exec("String(window.__order)", null)).toStringSlice());
+}
+
+// As in Chrome: each session numbers its own scripts from 1. The sessions'
+// scripts run in attach order, each session's in the order it added them, and
+// a detached session's scripts stop running.
+test "cdp.page: init scripts run per session in attach order and stop when their session detaches" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-IS", .session_id = "SID-A", .target_id = "TID-IS-0000000".*, .url = "hi.html" });
+    _ = try bc.attachSession(try testing.firstTarget(bc), "SID-B", null);
+    try ctx.processMessage(.{ .id = 1, .method = "Page.addScriptToEvaluateOnNewDocument", .sessionId = "SID-B", .params = .{ .source = orderScript("b1") } });
+    try ctx.processMessage(.{ .id = 2, .method = "Page.addScriptToEvaluateOnNewDocument", .sessionId = "SID-A", .params = .{ .source = orderScript("a1") } });
+    try ctx.processMessage(.{ .id = 3, .method = "Page.addScriptToEvaluateOnNewDocument", .sessionId = "SID-B", .params = .{ .source = orderScript("b2") } });
+    try ctx.processMessage(.{ .id = 4, .method = "Page.addScriptToEvaluateOnNewDocument", .sessionId = "SID-A", .params = .{ .source = orderScript("a2") } });
+    try expectInitScripts(&ctx, bc, 5, "a1,a2,b1,b2");
+    try ctx.expectSentResult(.{ .identifier = "1" }, .{ .id = 1, .session_id = "SID-B" });
+    try ctx.expectSentResult(.{ .identifier = "1" }, .{ .id = 2, .session_id = "SID-A" });
+    try ctx.expectSentResult(.{ .identifier = "2" }, .{ .id = 3, .session_id = "SID-B" });
+    try ctx.expectSentResult(.{ .identifier = "2" }, .{ .id = 4, .session_id = "SID-A" });
+
+    try ctx.processMessage(.{ .id = 6, .method = "Target.detachFromTarget", .params = .{ .sessionId = "SID-B" } });
+    try ctx.expectSentResult(null, .{ .id = 6 });
+    try expectInitScripts(&ctx, bc, 7, "a1,a2");
+}
+
+// As in Chrome: an identifier names one of the caller's own scripts.
+test "cdp.page: a session removes only its own init scripts" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-IR", .session_id = "SID-A", .target_id = "TID-IR-0000000".*, .url = "hi.html" });
+    _ = try bc.attachSession(try testing.firstTarget(bc), "SID-B", null);
+    try ctx.processMessage(.{ .id = 1, .method = "Page.addScriptToEvaluateOnNewDocument", .sessionId = "SID-A", .params = .{ .source = orderScript("a1") } });
+    try ctx.processMessage(.{ .id = 2, .method = "Page.addScriptToEvaluateOnNewDocument", .sessionId = "SID-A", .params = .{ .source = orderScript("a2") } });
+    try ctx.processMessage(.{ .id = 3, .method = "Page.addScriptToEvaluateOnNewDocument", .sessionId = "SID-B", .params = .{ .source = orderScript("b1") } });
+
+    // B has no script 2.
+    try ctx.processMessage(.{ .id = 4, .method = "Page.removeScriptToEvaluateOnNewDocument", .sessionId = "SID-B", .params = .{ .identifier = "2" } });
+    try ctx.expectSentResult(null, .{ .id = 4, .session_id = "SID-B" });
+    // B's script 1 is b1, not A's a1.
+    try ctx.processMessage(.{ .id = 5, .method = "Page.removeScriptToEvaluateOnNewDocument", .sessionId = "SID-B", .params = .{ .identifier = "1" } });
+    try ctx.expectSentResult(null, .{ .id = 5, .session_id = "SID-B" });
+    try expectInitScripts(&ctx, bc, 6, "a1,a2");
+}
+
+// Once a request pauses, queues A's detach and B's Fetch.disable, as a client
+// would while the page waits for that request.
+const DetachOnPause = struct {
+    ctx: *testing.TestContext,
+    sent: bool = false,
+
+    fn onIntercept(raw: *anyopaque, intercept: *const Notification.RequestIntercept) !void {
+        const self: *DetachOnPause = @ptrCast(@alignCast(raw));
+        if (self.sent or !intercept.wait_for_interception.*) return;
+        self.sent = true;
+        try self.ctx.queueMessage(.{ .id = 10, .method = "Target.detachFromTarget", .params = .{ .sessionId = "SID-A" } });
+        try self.ctx.queueMessage(.{ .id = 11, .method = "Fetch.disable", .sessionId = "SID-B" });
+    }
+};
+
+// A's first init script runs a sync XHR that B pauses. A detaches during the
+// wait, which a sync wait admits, and B lets the XHR go. A's next script
+// does not run, and B's scripts still do.
+test "cdp.page: a session that detaches during its own init script runs no more scripts" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-ID", .session_id = "SID-P", .target_id = "TID-ID-0000000".*, .url = "hi.html" });
+    const target = try testing.firstTarget(bc);
+    _ = try bc.attachSession(target, "SID-A", null);
+    _ = try bc.attachSession(target, "SID-B", null);
+    const sync_xhr = orderScript("a1") ++
+        \\ const x = new XMLHttpRequest();
+        \\ x.open('GET', 'http://127.0.0.1:9582/xhr', false);
+        \\ x.send();
+    ;
+    try ctx.processMessage(.{ .id = 1, .method = "Page.addScriptToEvaluateOnNewDocument", .sessionId = "SID-A", .params = .{ .source = sync_xhr } });
+    try ctx.processMessage(.{ .id = 2, .method = "Page.addScriptToEvaluateOnNewDocument", .sessionId = "SID-A", .params = .{ .source = orderScript("a2") } });
+    try ctx.processMessage(.{ .id = 3, .method = "Page.addScriptToEvaluateOnNewDocument", .sessionId = "SID-B", .params = .{ .source = orderScript("b1") } });
+    try ctx.processMessage(.{ .id = 4, .method = "Fetch.enable", .sessionId = "SID-B", .params = .{ .patterns = .{.{ .urlPattern = "*/xhr" }} } });
+
+    var answer: DetachOnPause = .{ .ctx = &ctx };
+    try bc.notification.register(.http_request_intercept, &answer, DetachOnPause.onIntercept);
+    defer bc.notification.unregister(.http_request_intercept, &answer);
+    const client = &bc.cdp.browser.http_client;
+    client.setWaitDeadline(lp.datetime.milliTimestamp(.boot) + 1000);
+    defer client.setWaitDeadline(null);
+
+    try expectInitScripts(&ctx, bc, 5, "a1,b1");
+    try testing.expect(answer.sent);
+    try ctx.expectSentEvent("Target.detachedFromTarget", .{ .sessionId = "SID-A" }, .{});
+}
