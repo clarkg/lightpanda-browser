@@ -362,6 +362,24 @@ test "cdp.log: entries go to the sessions that enabled the domain" {
     try testing.expectEqual(0, (try sentEntries(&ctx, "SID-LOG")).len);
 }
 
+// Its listeners stay until CDP.reap frees it, and send nothing.
+test "cdp.log: a detached session gets no entries" {
+    testing.silenceLog(&.{ .http, .js, .frame });
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-LOG", .target_id = "FID-0000000LOG".*, .session_id = "SID-LOG" });
+    _ = try bc.attachSession(try testing.firstTarget(bc), "SID-AUX", null);
+    try ctx.processMessage(.{ .id = 1, .method = "Log.enable", .sessionId = "SID-AUX" });
+    try ctx.processMessage(.{ .id = 2, .method = "Target.detachFromTarget", .params = .{ .sessionId = "SID-AUX" } });
+    try ctx.expectSentResult(null, .{ .id = 2 });
+
+    const page = try bc.session.createPage();
+    try page.navigate(fixtures ++ "log_subresources.html", .{});
+    try testing.waitForPage(bc);
+
+    try testing.expectEqual(0, (try sentEntries(&ctx, "SID-AUX")).len);
+}
+
 test "cdp.log: a refused override is reported to the session that sent it" {
     testing.expectLog(&.{ .cdp, .cdp, .cdp });
     var ctx = try testing.context();

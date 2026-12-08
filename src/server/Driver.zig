@@ -178,15 +178,24 @@ pub fn onDisconnect(self: *const Driver, err: ?anyerror) bool {
 pub fn run(self: *const Driver) void {
     self.attach(); // make HttpClient aware of our inbox
     defer self.detach(); // make HttpClient forget our inbox
-    while (true) {
-        const alive = self.tick() catch |err| {
-            log.err(self.scope, "tick", .{ .err = err });
-            return;
-        };
-        if (alive == false) {
-            return;
+    while (self.step()) {}
+}
+
+// Worker thread. One pass of the worker loop: a tick, then, with nothing on
+// the stack, freeing what ended during it (see CDP.reap). Returns false once
+// the worker is done.
+pub fn step(self: *const Driver) bool {
+    const alive = self.tick() catch |err| {
+        log.err(self.scope, "tick", .{ .err = err });
+        return false;
+    };
+    if (alive) {
+        switch (self.impl) {
+            .cdp => |cdp| cdp.reap(),
+            .bidi => {},
         }
     }
+    return alive;
 }
 
 // Worker thread. Tell the http_client about us (so it can monitor our inbox)

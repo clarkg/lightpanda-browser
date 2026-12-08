@@ -519,6 +519,11 @@ pub fn httpRequestFail(target: *CDP.Target, msg: *const Notification.RequestFail
 }
 
 pub fn httpRequestStart(arena: Allocator, target: *CDP.Target, msg: *const Notification.RequestStart) !void {
+    // The last session with Network on may have detached: the target listens
+    // until CDP.reap, and its extra headers stop applying now.
+    if (!target.enabled(.network)) {
+        return;
+    }
     const transfer = msg.transfer;
     const req = &transfer.req;
     const frame_id = req.document_frame_id orelse req.frame_id;
@@ -2266,4 +2271,32 @@ fn sessionNetworkEvents(ctx: *testing.TestContext, from: usize, session_id: []co
         try events.append(testing.arena_allocator, try std.fmt.allocPrint(testing.arena_allocator, "{s} {s}", .{ method.string, request_id }));
     }
     return events.items;
+}
+
+// A detached session's target listens until CDP.reap. A request that starts
+// in between gets no extra headers once no session has Network on.
+test "cdp.network: extra headers stop applying when the last Network session detaches" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-EH", .session_id = "SID-A", .target_id = "TID-EH-0000000".*, .url = "hi.html" });
+    _ = try bc.attachSession(try testing.firstTarget(bc), "SID-B", null);
+    try ctx.processMessage(.{ .id = 1, .method = "Network.enable", .sessionId = "SID-B" });
+    try ctx.processMessage(.{ .id = 2, .method = "Network.setExtraHTTPHeaders", .sessionId = "SID-B", .params = .{ .headers = .{ .@"X-Hop" = "from-b" } } });
+    try ctx.expectSentResult(null, .{ .id = 2, .session_id = "SID-B" });
+
+    const frame = (try testing.firstTarget(bc)).mainFrame() orelse unreachable;
+    var ls: lp.js.Local.Scope = undefined;
+    frame.js.localScope(&ls);
+    defer ls.deinit();
+    const echo =
+        \\ const x = new XMLHttpRequest();
+        \\ x.open('GET', 'http://127.0.0.1:9582/echo-x-hop', false);
+        \\ x.send();
+        \\ x.responseText;
+    ;
+    try testing.expectEqual("from-b", try (try ls.local.exec("{" ++ echo ++ "}", null)).toStringSlice());
+
+    try ctx.processMessage(.{ .id = 3, .method = "Target.detachFromTarget", .params = .{ .sessionId = "SID-B" } });
+    try ctx.expectSentResult(null, .{ .id = 3 });
+    try testing.expectEqual("NONE", try (try ls.local.exec("{" ++ echo ++ "}", null)).toStringSlice());
 }

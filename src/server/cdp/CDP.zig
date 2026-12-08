@@ -86,9 +86,16 @@ browser_session_id: ?[]const u8 = null,
 browser_context: ?BrowserContext,
 disable_set_cache_disabled: bool = false,
 
-// Re-used arena for processing a message. Works because we strictly process
-// one message at a time.
+// Re-used arena for processing a message. Reset when the outermost command
+// returns (see command_depth).
 message_arena: std.heap.ArenaAllocator,
+
+// Commands being dispatched. A sync wait, or a command that runs the event
+// loop (LP.waitUntil), dispatches messages inside the command on the stack.
+command_depth: u32 = 0,
+
+// A session detached or turned Fetch off since the last reap.
+reap_due: bool = false,
 
 // Retained until the outermost notification handler returns.
 notification_arena: std.heap.ArenaAllocator,
@@ -158,7 +165,7 @@ pub fn onMessage(self: *CDP, c: *Inbox.Message.Cdp) anyerror!void {
     }
 
     const arena = &self.message_arena;
-    defer _ = arena.reset(.{ .retain_with_limit = 1024 * 16 });
+    defer self.resetMessageArena();
     return self.dispatchParsed(arena.allocator(), .{ .cdp = self }, c.raw, c.input, null);
 }
 
@@ -167,8 +174,37 @@ pub fn onMessage(self: *CDP, c: *Inbox.Message.Cdp) anyerror!void {
 // caller that has bytes rather than a pre-parsed InputMessage.
 pub fn processMessage(self: *CDP, msg: []const u8) !void {
     const arena = &self.message_arena;
-    defer _ = arena.reset(.{ .retain_with_limit = 1024 * 16 });
+    defer self.resetMessageArena();
     return self.dispatch(arena.allocator(), .{ .cdp = self }, msg, null);
+}
+
+// A message dispatched inside another command (see command_depth) leaves the
+// arena to that command, which still uses it.
+fn resetMessageArena(self: *CDP) void {
+    if (self.command_depth == 0) {
+        _ = self.message_arena.reset(.{ .retain_with_limit = 1024 * 16 });
+    }
+}
+
+// Phase 2 of a session's end (see BrowserContext.detachSession): frees what
+// ended since the last call. Driver.run calls it between ticks, where no
+// command, notification or sync wait is on the stack. A drain is no such
+// point: LP.waitUntil drains while its command runs, and a sync wait while JS
+// runs.
+pub fn reap(self: *CDP) void {
+    if (comptime lp.IS_DEBUG) {
+        lp.assert(self.command_depth == 0 and self.notification_depth == 0, "CDP.reap nested", .{
+            .command_depth = self.command_depth,
+            .notification_depth = self.notification_depth,
+        });
+    }
+    if (!self.reap_due) {
+        return;
+    }
+    self.reap_due = false;
+    if (self.browser_context) |*bc| {
+        bc.reap();
+    }
 }
 
 pub const SendJSONOpts = struct {
@@ -204,6 +240,8 @@ pub fn dispatch(self: *CDP, arena: Allocator, sender: Command.Sender, str: []con
 // keeping `str` and the backing storage for `input`'s string slices
 // alive for the duration of the call.
 fn dispatchParsed(self: *CDP, arena: Allocator, sender: Command.Sender, str: []const u8, input: InputMessage, target_session_id: ?[]const u8) !void {
+    self.command_depth += 1;
+    defer self.command_depth -= 1;
     lp.metrics.serve_commands.incr(.cdp);
 
     var command = Command{
@@ -435,12 +473,19 @@ pub const BrowserContext = struct {
         set_child_nodes_sent: std.AutoHashMapUnmanaged(NodeRegistry.Id, void) = .empty,
         // null while Fetch is off on this session.
         fetch: ?fetch_domain.FetchState = null,
+        // Detached: no lookup finds it and nothing is sent on it. It waits
+        // in BrowserContext.detached for CDP.reap to free it.
+        state: enum { live, detached } = .live,
+        reap_node: std.SinglyLinkedList.Node = .{},
 
         pub const Domain = enum { console, dom, lifecycle, log, network, page, runtime, webmcp };
 
         /// V8 -> this session. Stamp OUR id on responses and events.
         pub fn onInspectorResponse(ctx: *anyopaque, _: u32, msg: []const u8) void {
             const self: *AttachedSession = @ptrCast(@alignCast(ctx));
+            if (self.state == .detached) {
+                return;
+            }
             self.target.bc.sendInspectorMessage(msg, self.id) catch |err| {
                 log.debug(.cdp, "send inspector response", .{ .err = err });
             };
@@ -448,6 +493,9 @@ pub const BrowserContext = struct {
 
         pub fn onInspectorEvent(ctx: *anyopaque, msg: []const u8) void {
             const self: *AttachedSession = @ptrCast(@alignCast(ctx));
+            if (self.state == .detached) {
+                return;
+            }
             if (log.enabled(.cdp, .debug)) {
                 // msg should be {"method":<method>,...
                 lp.assert(std.mem.startsWith(u8, msg, "{\"method\":"), "onInspectorEvent prefix", .{});
@@ -494,6 +542,9 @@ pub const BrowserContext = struct {
     //
     // Request with a session id that isn't there is rejected.
     attached_sessions: std.StringArrayHashMapUnmanaged(*AttachedSession) = .empty,
+
+    // Sessions detached since the last CDP.reap, which frees them.
+    detached: std.SinglyLinkedList = .{},
 
     http_proxy_changed: bool = false,
     user_agent_changed: bool = false,
@@ -808,39 +859,76 @@ pub const BrowserContext = struct {
         return attached;
     }
 
-    /// Stops the session's inspector session and forgets it.
+    /// Ends the session in two phases. This is phase 1, which frees nothing,
+    /// so it is safe inside a sync wait and under the command or JS that may
+    /// still use the session: the requests paused at it move on, no lookup
+    /// finds it any more, and nothing more is sent on it. Phase 2, CDP.reap,
+    /// stops its listeners and frees it with its inspector session.
     /// Returns false when no such session is attached.
     pub fn detachSession(self: *BrowserContext, session_id: []const u8) bool {
         const attached = self.attached_sessions.get(session_id) orelse return false;
         const target = attached.target;
-        if (attached.fetch != null) {
-            // While the session still has its place among the target's
-            // sessions: the requests paused at it move on to the next one.
-            target.fetchDisable(attached);
-        }
+        // While the session still has its place among the target's sessions:
+        // the requests paused at it move on to the next one.
+        target.fetchDisable(attached);
         _ = self.attached_sessions.orderedRemove(session_id);
         if (target.session_id) |primary| {
             if (std.mem.eql(u8, primary, session_id)) {
                 target.session_id = null;
             }
         }
-        if (attached.domains.contains(.network)) {
-            target.networkDisable(attached);
-        }
-        if (attached.domains.contains(.runtime)) {
-            target.runtimeDisable(attached);
-        }
-        if (attached.domains.contains(.console)) {
-            target.consoleDisable(attached);
-        }
-        if (attached.domains.contains(.webmcp)) {
-            target.webmcpDisable(attached);
-        }
-        if (attached.domains.contains(.lifecycle)) {
-            target.lifecycleEventsDisable(attached);
-        }
-        self.destroySession(attached);
+        _ = self.dropDownloadBehavior(attached);
+        attached.state = .detached;
+        self.detached.prepend(&attached.reap_node);
+        self.cdp.reap_due = true;
         return true;
+    }
+
+    // Phase 2 (see detachSession): each detached session stops listening and
+    // is freed, and the targets and the context stop listening for what no
+    // live session has on any more.
+    fn reap(self: *BrowserContext) void {
+        while (self.detached.popFirst()) |node| {
+            const attached: *AttachedSession = @fieldParentPtr("reap_node", node);
+            const target = attached.target;
+            if (attached.domains.contains(.network)) {
+                target.networkDisable(attached);
+            }
+            if (attached.domains.contains(.runtime)) {
+                target.runtimeDisable(attached);
+            }
+            if (attached.domains.contains(.console)) {
+                target.consoleDisable(attached);
+            }
+            if (attached.domains.contains(.webmcp)) {
+                target.webmcpDisable(attached);
+            }
+            if (attached.domains.contains(.lifecycle)) {
+                target.lifecycleEventsDisable(attached);
+            }
+            self.destroySession(attached);
+        }
+        for (self.targets.items) |target| {
+            target.syncFetchListeners();
+        }
+        if (!self.session.download_events_enabled) {
+            self.downloadEventsDisable();
+        }
+    }
+
+    // Frees the detached sessions of `target`, or all of them: their target
+    // or context is going away before CDP.reap runs.
+    fn freeDetached(self: *BrowserContext, target: ?*const Target) void {
+        var kept: std.SinglyLinkedList = .{};
+        while (self.detached.popFirst()) |node| {
+            const attached: *AttachedSession = @fieldParentPtr("reap_node", node);
+            if (target != null and attached.target != target.?) {
+                kept.prepend(node);
+                continue;
+            }
+            self.destroySession(attached);
+        }
+        self.detached = kept;
     }
 
     // Detaches every session attached to `target`.
@@ -855,6 +943,7 @@ pub const BrowserContext = struct {
             self.attached_sessions.orderedRemoveAt(i);
             self.destroySession(attached);
         }
+        self.freeDetached(target);
         target.session_id = null;
     }
 
@@ -863,21 +952,28 @@ pub const BrowserContext = struct {
             self.destroySession(attached);
         }
         self.attached_sessions.clearRetainingCapacity();
+        self.freeDetached(null);
         for (self.targets.items) |target| {
             target.session_id = null;
         }
     }
 
+    // Like Chrome, the download behavior goes away with the session that
+    // set it. Returns whether `attached` set it.
+    fn dropDownloadBehavior(self: *BrowserContext, attached: *const AttachedSession) bool {
+        const owner = self.download_session_id orelse return false;
+        if (!std.mem.eql(u8, owner, attached.id)) {
+            return false;
+        }
+        self.download_session_id = null;
+        self.session.download_behavior = .deny;
+        self.session.download_events_enabled = false;
+        return true;
+    }
+
     fn destroySession(self: *BrowserContext, attached: *AttachedSession) void {
-        if (self.download_session_id) |download_session_id| {
-            if (std.mem.eql(u8, download_session_id, attached.id)) {
-                // Like Chrome, the download behavior goes away with the
-                // session that set it.
-                self.download_session_id = null;
-                self.session.download_behavior = .deny;
-                self.session.download_events_enabled = false;
-                self.downloadEventsDisable();
-            }
+        if (self.dropDownloadBehavior(attached)) {
+            self.downloadEventsDisable();
         }
         if (attached.fetch) |*state| {
             fetch_domain.cancel(state, &self.cdp.browser.http_client);
@@ -1410,6 +1506,107 @@ test "cdp: syncRequest short-circuits after disconnect" {
         .shutdown_callback = HttpClient.noopShutdown,
     }, null);
     try testing.expectError(error.ClientDisconnected, transfer.submitSync(.{}));
+}
+
+// A session's end runs in two phases (BrowserContext.detachSession). A detach
+// dispatched inside a command that still runs on the session takes it out of
+// every lookup at once, and CDP.reap frees it only after that command returns.
+
+// The position of the first message sent so far that answers `msg_id`, or of
+// the first `method` event. Reads without ticking, so it only sees what
+// already ran.
+fn sentIndex(ctx: *testing.TestContext, msg_id: ?i64, method: ?[]const u8) !?usize {
+    try ctx.read();
+    for (ctx.received.items, 0..) |message, i| {
+        if (msg_id) |expected| {
+            const value = message.object.get("id") orelse continue;
+            if (value.integer == expected) return i;
+        }
+        if (method) |expected| {
+            const value = message.object.get("method") orelse continue;
+            if (std.mem.eql(u8, value.string, expected)) return i;
+        }
+    }
+    return null;
+}
+
+// The id of the one session waiting for CDP.reap, or null.
+fn awaitingReap(bc: *const BrowserContext) ?[]const u8 {
+    const node = bc.detached.first orelse return null;
+    lp.assert(node.next == null, "awaitingReap: more than one session", .{});
+    const attached: *const BrowserContext.AttachedSession = @fieldParentPtr("reap_node", node);
+    return attached.id;
+}
+
+test "cdp: a session detached inside its own command is freed only after the command returns" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-RP", .session_id = "SID-A", .target_id = "TID-RP-0000000".*, .url = "hi.html" });
+    _ = try bc.attachSession(try testing.firstTarget(bc), "SID-B", null);
+
+    // The sync XHR's wait dispatches the detach, with SID-B's Runtime.evaluate
+    // still running on SID-B's inspector session.
+    try ctx.queueMessage(.{ .id = 2, .method = "Target.detachFromTarget", .params = .{ .sessionId = "SID-B" } });
+    try ctx.processMessage(.{ .id = 1, .method = "Runtime.evaluate", .sessionId = "SID-B", .params = .{
+        .expression =
+        \\ const x = new XMLHttpRequest();
+        \\ x.open('GET', 'http://127.0.0.1:9582/xhr', false);
+        \\ x.send();
+        \\ window.syncStatus = x.status;
+        ,
+    } });
+    try testing.expect(try sentIndex(&ctx, 2, null) != null);
+    try testing.expect(try sentIndex(&ctx, null, "Target.detachedFromTarget") != null);
+    // The evaluate finished, and its answer went nowhere: SID-B is gone.
+    try testing.expectEqual(null, try sentIndex(&ctx, 1, null));
+    {
+        const frame = (try testing.firstTarget(bc)).mainFrame() orelse unreachable;
+        var ls: js.Local.Scope = undefined;
+        frame.js.localScope(&ls);
+        defer ls.deinit();
+        try testing.expectEqual(200, try (try ls.local.exec("window.syncStatus", null)).toI32());
+    }
+
+    // Between the phases: nothing can address SID-B, and it isn't freed yet.
+    try ctx.processMessage(.{ .id = 3, .method = "Runtime.evaluate", .sessionId = "SID-B", .params = .{ .expression = "1" } });
+    try ctx.expectSentError(-32001, "Unknown sessionId", .{ .id = 3 });
+    try testing.expectEqualSlices(u8, "SID-B", awaitingReap(bc) orelse "none");
+
+    ctx.cdp().reap();
+    try testing.expectEqual(null, awaitingReap(bc));
+}
+
+test "cdp: LP.waitUntil's drain does not free the session it runs on" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-RP", .session_id = "SID-A", .target_id = "TID-RP-0000000".* });
+    const page = try bc.session.createPage();
+    _ = try bc.attachSession(try testing.firstTarget(bc), "SID-B", null);
+    try page.navigate("http://127.0.0.1:9582/src/browser/tests/hi.html", .{});
+
+    // LP.waitUntil runs the event loop before it answers, and its drain
+    // dispatches the detach of the session it was sent on.
+    try ctx.queueMessage(.{ .id = 2, .method = "Target.detachFromTarget", .params = .{ .sessionId = "SID-B" } });
+    try ctx.processMessage(.{ .id = 1, .method = "LP.waitUntil", .sessionId = "SID-B", .params = .{ .until = "load", .timeout = 2000 } });
+    const detached_at = (try sentIndex(&ctx, 2, null)).?;
+    try testing.expect(detached_at < (try sentIndex(&ctx, 1, null)).?);
+    try testing.expectEqualSlices(u8, "SID-B", awaitingReap(bc) orelse "none");
+
+    ctx.cdp().reap();
+    try testing.expectEqual(null, awaitingReap(bc));
+}
+
+test "cdp: the worker loop frees a detached session after the tick that detached it" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-RP", .session_id = "SID-A", .target_id = "TID-RP-0000000".* });
+    _ = try bc.attachSession(try testing.firstTarget(bc), "SID-B", null);
+
+    try ctx.queueMessage(.{ .id = 1, .method = "Target.detachFromTarget", .params = .{ .sessionId = "SID-B" } });
+    ctx.driver.wakeup();
+    try testing.expectEqual(true, ctx.driver.step());
+    try testing.expect(try sentIndex(&ctx, 1, null) != null);
+    try testing.expectEqual(null, awaitingReap(bc));
 }
 
 test "cdp: --cookie-jar saves on dispose and --cookie loads it back" {

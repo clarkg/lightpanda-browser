@@ -1766,7 +1766,8 @@ fn drainInbox(self: *Client, mode: DrainMode) !void {
 // BiDi's network.continueRequest / continueResponse / failRequest /
 // provideResponse, are safe to
 // dispatch from inside a JS callback (they mutate transfer state via the
-// interception gate; they don't touch page / session / V8 state). The
+// interception gate; they don't touch page / session / V8 state). So are
+// the commands of isSessionRelease. The
 // check is exact on the parsed `method` field — no substring matching
 // against raw JSON.
 //
@@ -1777,11 +1778,22 @@ fn drainInbox(self: *Client, mode: DrainMode) !void {
 fn allowDuringSyncWait(msg: *Inbox.Message) bool {
     return switch (msg.payload) {
         .ping, .close, .disconnect, .quit, .link => true,
-        .cdp => |c| isFetchInterceptionMethod(c.input.method),
+        .cdp => |c| isFetchInterceptionMethod(c.input.method) or isSessionRelease(c.input.method),
         .bidi => |b| isBidiInterceptionMethod(if (b.input) |input| input.method else null),
         // HTTP WebDriver has no request interception.
         .bidi_http => false,
     };
+}
+
+// How the session that paused the request the page waits for lets go of it:
+// Fetch.disable, or a detach. Playwright's CDPSession.detach() first sends
+// Runtime.runIfWaitingForDebugger and waits for its answer. They free nothing
+// here: a session's end frees it only from CDP.reap, and
+// runIfWaitingForDebugger only answers.
+fn isSessionRelease(method: []const u8) bool {
+    return std.mem.eql(u8, method, "Fetch.disable") or
+        std.mem.eql(u8, method, "Target.detachFromTarget") or
+        std.mem.eql(u8, method, "Runtime.runIfWaitingForDebugger");
 }
 
 fn isTerminal(msg: *Inbox.Message) bool {
@@ -5270,7 +5282,7 @@ test "HttpClient: allowDuringSyncWait allows ping/close/disconnect" {
     try testing.expect(allowDuringSyncWait(&disconnect_err_msg));
 }
 
-test "HttpClient: allowDuringSyncWait allows only Fetch interception CDP methods" {
+test "HttpClient: allowDuringSyncWait allows the Fetch interception methods and their releases" {
     const test_arena = try testing.test_app.arena_pool.acquire(.tiny, "HttpClient test");
     defer test_arena.release();
 
@@ -5281,6 +5293,9 @@ test "HttpClient: allowDuringSyncWait allows only Fetch interception CDP methods
         "Fetch.failRequest",
         "Fetch.fulfillRequest",
         "Fetch.continueWithAuth",
+        "Fetch.disable",
+        "Target.detachFromTarget",
+        "Runtime.runIfWaitingForDebugger",
     }) |method| {
         var msg = Inbox.Message{
             .arena = test_arena,
@@ -5293,7 +5308,7 @@ test "HttpClient: allowDuringSyncWait allows only Fetch interception CDP methods
     }
 }
 
-test "HttpClient: allowDuringSyncWait denies non-Fetch CDP methods" {
+test "HttpClient: allowDuringSyncWait denies other CDP methods" {
     const test_arena = try testing.test_app.arena_pool.acquire(.tiny, "HttpClient test");
     defer test_arena.release();
 
@@ -5304,7 +5319,6 @@ test "HttpClient: allowDuringSyncWait denies non-Fetch CDP methods" {
         "Runtime.evaluate",
         "Target.createTarget",
         "Fetch.enable",
-        "Fetch.disable",
         "",
     }) |method| {
         var msg = Inbox.Message{

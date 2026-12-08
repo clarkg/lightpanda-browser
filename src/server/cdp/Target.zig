@@ -556,10 +556,16 @@ pub fn fetchEnable(self: *Target, attached: *BrowserContext.AttachedSession, pat
     try notification.register(.http_request_auth_required, self, onHttpRequestAuthRequired);
 }
 
-// The requests paused at the session move on (see fetch.release). The target
-// stops listening once none of its sessions has Fetch on.
+// The requests paused at the session move on (see fetch.release). A sync wait
+// runs this, so the target stops listening only at CDP.reap.
 pub fn fetchDisable(self: *Target, attached: *BrowserContext.AttachedSession) void {
     fetch.release(self, attached);
+    self.cdp.reap_due = true;
+}
+
+// From CDP.reap: the target stops listening once none of its sessions has
+// Fetch on. Until then its listeners pause nothing.
+pub fn syncFetchListeners(self: *Target) void {
     for (self.bc.attached_sessions.values()) |other| {
         if (other.target == self and other.fetch != null) {
             return;
@@ -624,10 +630,11 @@ pub fn logDisable(self: *Target, attached: *AttachedSession) void {
     attached.domains.remove(.log);
 }
 
+// A detached session listens until CDP.reap, and sends nothing.
 fn onLogResponseHeaderDone(ctx: *anyopaque, msg: *const Notification.ResponseHeaderDone) !void {
     const attached: *AttachedSession = @ptrCast(@alignCast(ctx));
     const self = attached.target;
-    if (!self.ownsTransfer(msg.transfer)) return;
+    if (attached.state == .detached or !self.ownsTransfer(msg.transfer)) return;
     const arena = self.bc.acquireNotificationArena();
     defer self.bc.releaseNotificationArena();
     return @import("domains/log.zig").httpResponseHeaderDone(arena, self, attached.id, msg);
@@ -636,7 +643,7 @@ fn onLogResponseHeaderDone(ctx: *anyopaque, msg: *const Notification.ResponseHea
 fn onLogRequestFail(ctx: *anyopaque, msg: *const Notification.RequestFail) !void {
     const attached: *AttachedSession = @ptrCast(@alignCast(ctx));
     const self = attached.target;
-    if (!self.ownsTransfer(msg.transfer)) return;
+    if (attached.state == .detached or !self.ownsTransfer(msg.transfer)) return;
     const arena = self.bc.acquireNotificationArena();
     defer self.bc.releaseNotificationArena();
     return @import("domains/log.zig").httpRequestFail(arena, self, attached.id, msg);
