@@ -436,7 +436,7 @@ test "link: nested serialization preserves complete frames and recovers from err
     try testing.expectEqual(6, ctx.received.items.len);
 }
 
-test "link: stops reading once the worker's inbox backs up" {
+test "link: stops reading once its frames back up the worker's inbox" {
     var pair: [2]posix.socket_t = undefined;
     if (std.c.socketpair(posix.AF.LOCAL, posix.SOCK.STREAM, 0, &pair) != 0) {
         return error.SocketPairFailed;
@@ -463,20 +463,31 @@ test "link: stops reading once the worker's inbox backs up" {
     try testing.expectEqual(true, read.keep);
     try testing.expectEqual(false, read.pushed);
 
-    // a worker that has fallen this far behind isn't going to catch up
-    {
-        const arena = try testing.test_app.arena_pool.acquire(link.max_inbox_backlog, "backlog test");
-        const payload = try arena.allocator().alloc(u8, link.max_inbox_backlog);
-        inbox.push(arena, .{ .bidi = .{ .raw = payload, .input = null } });
+    // two frames the worker hasn't taken are as far behind as it may fall
+    const command = "{\"id\":1,\"method\":\"Browser.getVersion\"}";
+    link.max_inbox_backlog = 2 * command.len;
+    for (0..2) |_| {
+        try writeTestFrame(pair[0], command);
+        try testing.expect((try link.readAvailable(1024)).pushed);
     }
-    try testing.expectEqual(link.max_inbox_backlog, inbox.queuedBytes());
+
+    // a worker that has fallen this far behind isn't going to catch up
+    try writeTestFrame(pair[0], command);
     try testing.expectError(error.InboxBacklog, link.readAvailable(1024));
 
     // and it recovers once the worker drains
-    {
-        const msg = inbox.pop().?;
-        defer msg.deinit();
+    while (inbox.pop()) |msg| {
+        msg.deinit();
     }
-    try testing.expectEqual(0, inbox.queuedBytes());
-    _ = try link.readAvailable(1024);
+    try testing.expect((try link.readAvailable(1024)).pushed);
+}
+
+// A client's text frame: masked, with a zero mask that leaves the payload as is.
+fn writeTestFrame(socket: posix.socket_t, payload: []const u8) !void {
+    var frame: [131]u8 = undefined;
+    frame[0] = 129; // fin | text
+    frame[1] = 128 | @as(u8, @intCast(payload.len));
+    @memset(frame[2..6], 0);
+    @memcpy(frame[6..][0..payload.len], payload);
+    try sys_net.writeAll(socket, frame[0 .. 6 + payload.len]);
 }

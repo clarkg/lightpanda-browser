@@ -1979,29 +1979,34 @@ test "server: HTTP session outlives its websocket" {
         try testing.expectEqual(.close, msg.type);
     }
 
-    // The worker lets go of its link right after replying; the loop learns
-    // of it a moment later, and asks for a retry (429, not the 409 of a
-    // session someone else is actually connected to) until then.
-    var c = try createTestClient();
+    var c = try reattachSession(path);
     defer c.deinit();
-    var attempts: usize = 0;
-    while (true) : (attempts += 1) {
-        const res = try c.upgradeRequest(path);
-        if (std.mem.startsWith(u8, res, "HTTP/1.1 101 ")) {
-            break;
-        }
-        try testing.expect(std.mem.startsWith(u8, res, "HTTP/1.1 429 "));
-        try testing.expect(attempts < 100);
-        c.deinit();
-        c = try createTestClient();
-        lp.io.sleep(.fromMilliseconds(10), .awake) catch {};
-    }
 
     // same worker: the context created over the first websocket is there
     try c.bidiCommand("{\"id\":2,\"method\":\"browsingContext.getTree\"}");
     const res = try c.readWebsocketMessage() orelse return error.NoMessage;
     defer if (res.cleanup_fragment) c.reader.cleanup();
     try testing.expect(std.mem.find(u8, res.data, "\"url\":\"about:blank\"") != null);
+}
+
+// Upgrades to an HTTP session's websocket. The worker lets go of its previous
+// link right after replying; the loop learns of it a moment later, and asks
+// for a retry (429, not the 409 of a session someone else is actually
+// connected to) until then.
+fn reattachSession(path: []const u8) !TestClient {
+    var attempts: usize = 0;
+    while (true) : (attempts += 1) {
+        var c = try createTestClient();
+        errdefer c.deinit();
+        const res = try c.upgradeRequest(path);
+        if (std.mem.startsWith(u8, res, "HTTP/1.1 101 ")) {
+            return c;
+        }
+        try testing.expect(std.mem.startsWith(u8, res, "HTTP/1.1 429 "));
+        try testing.expect(attempts < 100);
+        c.deinit();
+        lp.io.sleep(.fromMilliseconds(10), .awake) catch {};
+    }
 }
 
 test "server: HTTP session idle timeout" {
@@ -3687,7 +3692,65 @@ const LoopTest = struct {
     }
 
     fn deinit(self: *LoopTest) void {
+        if (self.server.worker_pool.live != 0) {
+            // a failed test left a worker running: stop it, or deinit waits on it forever
+            self.server.shutdown();
+            while (self.server.runOnce()) {}
+        }
         self.server.deinit();
+    }
+
+    // One turn of the loop that never blocks: a wakeup that doesn't come
+    // fails the test instead of hanging it.
+    fn turn(self: *LoopTest) void {
+        self.server.io_engine.signal();
+        _ = self.server.runOnce();
+    }
+
+    // Runs the loop until `fd` is readable: replies and close frames come
+    // from the worker while the loop keeps feeding it.
+    fn runUntilReadable(self: *LoopTest, fd: posix.socket_t) !void {
+        for (0..2000) |_| {
+            self.turn();
+            var pfd = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
+            if (try posix.poll(&pfd, 5) != 0) {
+                return;
+            }
+        }
+        return error.Timeout;
+    }
+
+    fn runFor(self: *LoopTest, ms: u64) void {
+        const end = lp.datetime.milliTimestamp(.boot) + ms;
+        while (lp.datetime.milliTimestamp(.boot) < end) {
+            self.turn();
+            lp.io.sleep(.fromMilliseconds(5), .awake) catch {};
+        }
+    }
+
+    fn runUntilNoWorkers(self: *LoopTest) !void {
+        for (0..2000) |_| {
+            if (self.server.worker_pool.live == 0) {
+                return;
+            }
+            self.turn();
+            lp.io.sleep(.fromMilliseconds(5), .awake) catch {};
+        }
+        return error.Timeout;
+    }
+
+    // POST /session: an HTTP WebDriver session, returning its id.
+    fn postSession(self: *LoopTest) ![36]u8 {
+        const client, _ = try self.accept();
+        defer sys_net.close(client);
+        const body = "{\"capabilities\":{}}";
+        try sys_net.writeAll(client, std.fmt.comptimePrint("POST /session HTTP/1.1\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body }));
+        try self.runUntilReadable(client);
+        var buf: [1024]u8 = undefined;
+        const n = try posix.read(client, &buf);
+        const marker = "\"sessionId\":\"";
+        const start = (std.mem.find(u8, buf[0..n], marker) orelse return error.NoSession) + marker.len;
+        return buf[start..][0..36].*;
     }
 
     fn expectResponse(self: *const LoopTest, client: posix.socket_t, prefix: []const u8) !void {
@@ -3939,4 +4002,284 @@ test "server: unix listener accepts a client and removes owned socket on shutdow
     server.deinit();
     live = false;
     try testing.expect(std.c.access(path.ptr, 0) != 0);
+}
+
+// A websocket client of a LoopTest server. The loop runs on the test's thread,
+// so every wait for the server runs it.
+const LoopClient = struct {
+    lt: *LoopTest,
+    socket: posix.socket_t,
+    reader: WS.ReaderNoMask,
+
+    // Connects and upgrades to `path`.
+    fn open(lt: *LoopTest, path: []const u8) !LoopClient {
+        const socket, _ = try lt.accept();
+        errdefer sys_net.close(socket);
+
+        var request_buf: [256]u8 = undefined;
+        try sys_net.writeAll(socket, try std.mem.print(&request_buf, "GET {s} HTTP/1.1\r\n" ++
+            "Connection: upgrade\r\n" ++
+            "Upgrade: websocket\r\n" ++
+            "sec-websocket-version:13\r\n" ++
+            "sec-websocket-key: this is my key\r\n\r\n", .{path}));
+        try lt.runUntilReadable(socket);
+        // the 101 is one write, and nothing follows it until we send a command
+        var response_buf: [256]u8 = undefined;
+        const n = try posix.read(socket, &response_buf);
+        try testing.expect(std.mem.startsWith(u8, response_buf[0..n], "HTTP/1.1 101 "));
+
+        return .{ .lt = lt, .socket = socket, .reader = try .init(testing.allocator, 64 * 1024) };
+    }
+
+    fn deinit(self: *LoopClient) void {
+        self.reader.deinit();
+        sys_net.close(self.socket);
+    }
+
+    // A masked frame with a zero mask, which leaves the payload as is.
+    fn sendFrame(self: *const LoopClient, opcode: u8, payload: []const u8) !void {
+        var frame: [512]u8 = undefined;
+        frame[0] = 128 | opcode; // fin
+        var header_len: usize = 2;
+        if (payload.len <= 125) {
+            frame[1] = 128 | @as(u8, @intCast(payload.len));
+        } else {
+            frame[1] = 128 | 126;
+            std.mem.writeInt(u16, frame[2..4], @intCast(payload.len), .big);
+            header_len = 4;
+        }
+        @memset(frame[header_len..][0..4], 0);
+        @memcpy(frame[header_len + 4 ..][0..payload.len], payload);
+        try sys_net.writeAll(self.socket, frame[0 .. header_len + 4 + payload.len]);
+    }
+
+    fn send(self: *const LoopClient, payload: []const u8) !void {
+        return self.sendFrame(1, payload);
+    }
+
+    fn next(self: *LoopClient) !WS.Message {
+        while (true) {
+            if (try self.reader.next()) |msg| {
+                return msg;
+            }
+            self.reader.compact();
+            try self.lt.runUntilReadable(self.socket);
+            const n = try posix.read(self.socket, self.reader.readBuf());
+            if (n == 0) {
+                return error.Closed;
+            }
+            self.reader.len += n;
+        }
+    }
+
+    // Sends a command and returns its reply, skipping the events before it.
+    fn call(self: *LoopClient, id: i64, payload: []const u8) !std.json.Parsed(std.json.Value) {
+        try self.send(payload);
+        while (true) {
+            const msg = try self.next();
+            try testing.expectEqual(.text, msg.type);
+            const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, msg.data, .{ .allocate = .alloc_always });
+            if (parsed.value.object.get("id")) |got| {
+                if (got.integer == id) {
+                    return parsed;
+                }
+            }
+            parsed.deinit();
+        }
+    }
+
+    // A blank page with a session on it; returns the session id in `buf`.
+    fn attachPage(self: *LoopClient, buf: []u8) ![]const u8 {
+        const created = try self.call(1, "{\"id\":1,\"method\":\"Target.createTarget\",\"params\":{\"url\":\"about:blank\"}}");
+        defer created.deinit();
+        const target_id = created.value.object.get("result").?.object.get("targetId").?.string;
+
+        var command_buf: [256]u8 = undefined;
+        const attached = try self.call(2, try std.mem.print(&command_buf, "{{\"id\":2,\"method\":\"Target.attachToTarget\",\"params\":{{\"targetId\":\"{s}\",\"flatten\":true}}}}", .{target_id}));
+        defer attached.deinit();
+        const session_id = attached.value.object.get("result").?.object.get("sessionId").?.string;
+        @memcpy(buf[0..session_id.len], session_id);
+        return buf[0..session_id.len];
+    }
+
+    const Rest = struct {
+        // what the server's close frame said, if it sent one
+        close_code: ?u16 = null,
+        // whether the script returned its 42
+        finished: bool = false,
+    };
+
+    // Reads until the server hangs up.
+    fn readToEnd(self: *LoopClient) !Rest {
+        var rest: Rest = .{};
+        while (true) {
+            const msg = self.next() catch |err| switch (err) {
+                error.Closed, error.ConnectionResetByPeer => return rest,
+                else => return err,
+            };
+            switch (msg.type) {
+                .close => rest.close_code = std.mem.readInt(u16, msg.data[0..2], .big),
+                .text => if (std.mem.find(u8, msg.data, "\"value\":42") != null) {
+                    rest.finished = true;
+                },
+                else => {},
+            }
+        }
+    }
+};
+
+// A private browser's websocket from upgrade to exit, counted as one
+// connection throughout.
+test "server: a private browser's websocket lifecycle" {
+    var lt = try LoopTest.init();
+    defer lt.deinit();
+
+    const idle, const conn = try lt.accept();
+    defer sys_net.close(idle);
+    try testing.expectEqual(1, lt.server.liveConnections());
+
+    var ws = try LoopClient.open(&lt, "/");
+    defer ws.deinit();
+    // the upgraded connection is now the worker
+    try testing.expectEqual(2, lt.server.liveConnections());
+    try testing.expectEqual(1, lt.server.worker_pool.live);
+
+    {
+        const version = try ws.call(1, "{\"id\":1,\"method\":\"Browser.getVersion\"}");
+        defer version.deinit();
+        try testing.expect(version.value.object.get("result") != null);
+    }
+    // the worker has adopted its websocket, which doesn't count twice
+    try testing.expectEqual(2, lt.server.liveConnections());
+
+    try ws.sendFrame(8, "");
+    try testing.expectEqual(1000, (try ws.readToEnd()).close_code);
+    try lt.runUntilNoWorkers();
+    try testing.expectEqual(null, lt.server.workers.first);
+    try testing.expectEqual(1, lt.server.liveConnections());
+
+    http.disconnect(lt.server, conn);
+    try testing.expectEqual(0, lt.server.liveConnections());
+}
+
+// What ends a private browser's running script (design 7.5). A close frame
+// or invalid JSON leaves it running, and the worker answers once it returns.
+// EOF or a read error stops it.
+test "server: only EOF or a read error stops a private browser's script" {
+    const Ending = enum { close_frame, invalid_json, eof, bad_frame };
+    const cases = [_]struct { Ending, ?u16 }{
+        .{ .close_frame, 1000 },
+        .{ .invalid_json, 1002 },
+        .{ .eof, null },
+        .{ .bad_frame, 1002 },
+    };
+    for (cases) |case| {
+        const ending, const close_code = case;
+        errdefer std.debug.print("ending: {s}\n", .{@tagName(ending)});
+
+        var lt = try LoopTest.init();
+        defer lt.deinit();
+        var ws = try LoopClient.open(&lt, "/");
+        defer ws.deinit();
+
+        var session_buf: [32]u8 = undefined;
+        const session_id = try ws.attachPage(&session_buf);
+
+        // a script only a terminate ends, or one that ends on its own after
+        // the ending has arrived
+        const stops = ending == .eof or ending == .bad_frame;
+        const script = if (stops) "while (true) {}" else "const end = Date.now() + 500; while (Date.now() < end) {} 42";
+        var command_buf: [256]u8 = undefined;
+        try ws.send(try std.mem.print(&command_buf, "{{\"id\":3,\"method\":\"Runtime.evaluate\",\"params\":{{\"expression\":\"{s}\"}},\"sessionId\":\"{s}\"}}", .{ script, session_id }));
+        // the worker is in the script by the time the ending arrives
+        lt.runFor(100);
+
+        switch (ending) {
+            .close_frame => try ws.sendFrame(8, ""),
+            .invalid_json => try ws.send("not json"),
+            .eof => try sys_net.shutdown(ws.socket, .send),
+            // 3 isn't a frame type
+            .bad_frame => try sys_net.writeAll(ws.socket, &.{ 131, 128, 'm', 'a', 's', 'k' }),
+        }
+
+        const rest = try ws.readToEnd();
+        try testing.expectEqual(!stops, rest.finished);
+        try testing.expectEqual(close_code, rest.close_code);
+        try lt.runUntilNoWorkers();
+    }
+}
+
+test "server: shutdown ends every worker that has a live websocket" {
+    var lt = try LoopTest.init();
+    defer lt.deinit();
+
+    var cdp = try LoopClient.open(&lt, "/");
+    defer cdp.deinit();
+    {
+        const version = try cdp.call(1, "{\"id\":1,\"method\":\"Browser.getVersion\"}");
+        defer version.deinit();
+    }
+
+    const session_id = try lt.postSession();
+    var path_buf: [64]u8 = undefined;
+    var bidi = try LoopClient.open(&lt, try std.mem.print(&path_buf, "/session/{s}", .{&session_id}));
+    defer bidi.deinit();
+    {
+        const status = try bidi.call(1, "{\"id\":1,\"method\":\"session.status\"}");
+        defer status.deinit();
+    }
+    try testing.expectEqual(2, lt.server.worker_pool.live);
+
+    lt.server.shutdown();
+    // each worker hangs up and gives its slot back
+    _ = try cdp.readToEnd();
+    _ = try bidi.readToEnd();
+    try lt.runUntilNoWorkers();
+    try testing.expect(lt.server.shutdown_begun);
+    try testing.expectEqual(0, lt.server.liveConnections());
+}
+
+// A BiDi HTTP session hands its websocket back however the client leaves,
+// and takes the next one.
+test "server: HTTP session survives each way its websocket can end" {
+    const session_id = try createHTTPSession("{\"capabilities\":{}}", false);
+    defer deleteHTTPSession(&session_id, true) catch |err| @panic(@errorName(err));
+
+    var path_buf: [64]u8 = undefined;
+    const path = try std.mem.print(&path_buf, "/session/{s}", .{&session_id});
+
+    {
+        var c = try reattachSession(path);
+        defer c.deinit();
+        try c.bidiCommand("{\"id\":1,\"method\":\"browsingContext.create\",\"params\":{\"type\":\"tab\"}}");
+        try discardBidiMessage(&c);
+        // and hang up: EOF, with no close frame
+    }
+
+    {
+        var c = try reattachSession(path);
+        defer c.deinit();
+        // a read error: client frames must be masked
+        try sys_net.writeAll(c.socket, &.{ 129, 1, 'a' });
+        const msg = try c.readWebsocketMessage() orelse return error.NoMessage;
+        try testing.expectEqual(.close, msg.type);
+        try testing.expectEqual(1002, std.mem.readInt(u16, msg.data[0..2], .big));
+    }
+
+    {
+        var c = try reattachSession(path);
+        defer c.deinit();
+        try sys_net.writeAll(c.socket, &[_]u8{ 136, 128, 0, 0, 0, 0 });
+        const msg = try c.readWebsocketMessage() orelse return error.NoMessage;
+        try testing.expectEqual(.close, msg.type);
+        try testing.expectEqual(1000, std.mem.readInt(u16, msg.data[0..2], .big));
+    }
+
+    // the same session, with the context the first websocket created
+    var c = try reattachSession(path);
+    defer c.deinit();
+    try c.bidiCommand("{\"id\":2,\"method\":\"browsingContext.getTree\"}");
+    const res = try c.readWebsocketMessage() orelse return error.NoMessage;
+    defer if (res.cleanup_fragment) c.reader.cleanup();
+    try testing.expect(std.mem.find(u8, res.data, "\"url\":\"about:blank\"") != null);
 }
