@@ -2468,3 +2468,51 @@ test "cdp.target: Page.close on the STARTUP session closes the placeholder" {
     try ctx.processMessage(.{ .id = 3, .method = "Page.close", .sessionId = "STARTUP" });
     try ctx.expectSentError(-31999, "TargetNotLoaded", .{ .id = 3 });
 }
+
+// The STARTUP placeholder stands for Chrome's first tab. Chrome detaches that
+// tab's session with a detachedFromTarget before the reply, and attaches the
+// tab again when auto-attach is turned on again.
+test "cdp.target: detachFromTarget detaches the STARTUP placeholder" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    try ctx.processMessage(.{ .id = 1, .method = "Target.setAutoAttach", .params = .{ .autoAttach = true, .waitForDebuggerOnStart = false } });
+    try ctx.expectSentEvent("Target.attachedToTarget", .{ .sessionId = "STARTUP" }, .{ .index = 0 });
+    try ctx.expectSentCount(2);
+
+    try ctx.processMessage(.{ .id = 2, .method = "Target.detachFromTarget", .params = .{ .sessionId = "STARTUP" } });
+    try ctx.expectSentEvent("Target.detachedFromTarget", .{ .targetId = "TID-STARTUP", .sessionId = "STARTUP" }, .{ .index = 2 });
+    try ctx.expectSentResult(null, .{ .id = 2, .index = 3 });
+
+    try ctx.processMessage(.{ .id = 3, .method = "Target.setAutoAttach", .params = .{ .autoAttach = true, .waitForDebuggerOnStart = false } });
+    try ctx.expectSentResult(null, .{ .id = 3, .index = 5 });
+    const again = (try ctx.getSentMessage(4)).?.object;
+    try testing.expectEqualSlices(u8, "Target.attachedToTarget", again.get("method").?.string);
+    try testing.expectEqualSlices(u8, "STARTUP", again.get("params").?.object.get("sessionId").?.string);
+}
+
+// Playwright attaches to the placeholder before it makes a page, so the
+// placeholder is still attached once a browser context exists.
+test "cdp.target: detachFromTarget detaches the STARTUP placeholder after a page exists" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    try ctx.processMessage(.{ .id = 1, .method = "Target.setAutoAttach", .params = .{ .autoAttach = true, .waitForDebuggerOnStart = false } });
+    try ctx.expectSentCount(2);
+    try ctx.processMessage(.{ .id = 2, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
+    try ctx.expectSentEvent("Target.attachedToTarget", .{ .sessionId = "SID-1" }, .{});
+    try ctx.expectSentResult(null, .{ .id = 2 });
+    const sent = ctx.received.items.len;
+
+    try ctx.processMessage(.{ .id = 3, .method = "Target.detachFromTarget", .params = .{ .sessionId = "STARTUP" } });
+    try ctx.expectSentEvent("Target.detachedFromTarget", .{ .targetId = "TID-STARTUP", .sessionId = "STARTUP" }, .{ .index = sent });
+    try ctx.expectSentResult(null, .{ .id = 3, .index = sent + 1 });
+
+    // The page keeps its session, and the placeholder isn't announced now
+    // that a real page exists.
+    try ctx.processMessage(.{ .id = 4, .method = "Target.setAutoAttach", .params = .{ .autoAttach = true, .waitForDebuggerOnStart = false } });
+    try ctx.expectSentResult(null, .{ .id = 4, .index = sent + 2 });
+    try ctx.expectSentCount(sent + 3);
+    try ctx.processMessage(.{ .id = 5, .method = "Runtime.evaluate", .sessionId = "SID-1", .params = .{ .expression = "1" } });
+    try ctx.expectSentResult(.{ .result = .{ .value = 1 } }, .{ .id = 5, .session_id = "SID-1" });
+}
