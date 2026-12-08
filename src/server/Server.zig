@@ -1458,14 +1458,24 @@ pub const Worker = struct {
                     .socket => |socket| socket,
                     .session => return error.NoSocket,
                 };
-                const cdp = try allocator.create(CDP);
+                const cdp = allocator.create(CDP) catch |err| {
+                    // init didn't get to own the socket
+                    sys_net.close(socket);
+                    return err;
+                };
                 defer allocator.destroy(cdp);
                 try cdp.init(server.app, socket, &self.inbox);
                 defer cdp.deinit();
                 self.run(.init(.{ .cdp = cdp }, &self.inbox), &cdp.link);
             },
             .bidi => {
-                const bidi = try allocator.create(BiDi);
+                const bidi = allocator.create(BiDi) catch |err| {
+                    // init didn't get to own the socket
+                    if (origin == .socket) {
+                        sys_net.close(origin.socket);
+                    }
+                    return err;
+                };
                 defer allocator.destroy(bidi);
                 try bidi.init(server.app, &self.inbox, switch (origin) {
                     .socket => |socket| .{ .socket = socket },
