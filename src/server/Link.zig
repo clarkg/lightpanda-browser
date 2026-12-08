@@ -651,3 +651,59 @@ test "link: a shared link's send has one deadline per message, and failing close
     try testing.expect(lp.datetime.milliTimestamp(.boot) - start < 1000);
     try testing.expect(link.closed);
 }
+
+// A peer that reads, but never catches up: each message gets through within
+// the deadline, but the time the sends wait adds up. Once it reaches the
+// deadline, counted from when the peer last took everything sent, the link
+// closes: the peer costs the other clients one deadline in all, however many
+// messages it is sent.
+test "link: a shared link's sends to a peer that never catches up stop after one deadline in all" {
+    var pair: [2]posix.socket_t = undefined;
+    if (std.c.socketpair(posix.AF.LOCAL, posix.SOCK.STREAM, 0, &pair) != 0) {
+        return error.SocketPairFailed;
+    }
+    // pair[1] is the link's, closed by its deinit
+    defer sys_net.close(pair[0]);
+
+    const small = std.mem.toBytes(@as(c_int, 4096));
+    try posix.setsockopt(pair[0], posix.SOL.SOCKET, posix.SO.RCVBUF, &small);
+    try posix.setsockopt(pair[1], posix.SOL.SOCKET, posix.SO.SNDBUF, &small);
+    const nonblocking = @as(u32, @bitCast(posix.O{ .NONBLOCK = true }));
+    const flags = try sys_net.fcntl(pair[1], posix.F.GETFL, 0);
+    _ = try sys_net.fcntl(pair[1], posix.F.SETFL, flags | nonblocking);
+
+    var inbox: Inbox = .init(testing.allocator);
+    defer inbox.deinit();
+    var link: Link = undefined;
+    try link.init(testing.test_app, pair[1], .cdp, &inbox);
+    defer link.deinit();
+    link.shared = true;
+    link.send_timeout_ms = 200;
+
+    // 4 KB every 20 ms: each 24 KB message waits about 100 ms.
+    const Reader = struct {
+        fn run(fd: posix.socket_t) void {
+            var buf: [4096]u8 = undefined;
+            while (true) {
+                const n = posix.read(fd, &buf) catch return;
+                if (n == 0) return;
+                lp.io.sleep(.fromMilliseconds(20), .awake) catch {};
+            }
+        }
+    };
+    const reader = try std.Thread.spawn(.{}, Reader.run, .{pair[0]});
+    defer reader.join();
+    // first, so the reader sees the end of the socket however the test ends
+    defer sys_net.shutdown(pair[1], .both) catch {};
+
+    const payload = try testing.allocator.alloc(u8, 24 * 1024);
+    defer testing.allocator.free(payload);
+    @memset(payload, 'a');
+
+    const start = lp.datetime.milliTimestamp(.boot);
+    for (0..10) |_| {
+        try link.send(payload);
+    }
+    try testing.expect(link.closed);
+    try testing.expect(lp.datetime.milliTimestamp(.boot) - start < 600);
+}
