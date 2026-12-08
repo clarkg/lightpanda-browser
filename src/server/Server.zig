@@ -6229,3 +6229,124 @@ test "server: a teardown that dispatch refuses doesn't end a sync wait" {
         try testing.expectEqualSlices(u8, page.target(), infos[0].object.get("targetId").?.string);
     }
 }
+
+// Once a browser's last page closes or its context is disposed, no page JS can
+// run: Driver.tick falls back to http_client.tick without entering Runner._tick.
+// If the watchdog heartbeat stays armed there, non-poll time across pageless
+// commands accumulates until the watchdog kills the browser.
+test "server: a pageless browser after closing its last page does not trip the watchdog" {
+    const CloseKind = enum { dispose_context, close_target };
+    for ([_]CloseKind{ .dispose_context, .close_target }) |kind| {
+        errdefer std.debug.print("kind: {s}\n", .{@tagName(kind)});
+        const app = testing.test_app;
+        const saved = app.watchdog;
+        app.watchdog = .init(1_000);
+        try app.watchdog.start();
+        defer {
+            app.watchdog.deinit();
+            app.watchdog = saved;
+        }
+
+        var lt = try LoopTest.init();
+        defer lt.deinit();
+        var browser = try lt.postBrowser("");
+        var a = try LoopClient.rejoin(&lt, browser.path());
+        defer a.deinit();
+
+        // Create a blank page so Runner._tick arms the watchdog heartbeat; no JS runs.
+        var page = try a.newPage("about:blank");
+        lt.runFor(50);
+
+        // Close the only page or dispose the context so Driver.pageWait returns null.
+        var params_buf: [128]u8 = undefined;
+        switch (kind) {
+            .close_target => {
+                (try a.command("Target.closeTarget", try std.mem.print(&params_buf, "{{\"targetId\":\"{s}\"}}", .{page.target()}), null)).deinit();
+                // Wait for the current 1 s waitForFrameCDP tick to return.
+                lt.runFor(1_100);
+            },
+            .dispose_context => {
+                const contexts = try a.command("Target.getBrowserContexts", "{}", null);
+                defer contexts.deinit();
+                const ctx_id = contexts.value.object.get("result").?.object.get("browserContextIds").?.array.items[0].string;
+                (try a.command("Target.disposeBrowserContext", try std.mem.print(&params_buf, "{{\"browserContextId\":\"{s}\"}}", .{ctx_id}), null)).deinit();
+            },
+        }
+
+        const Poller = struct {
+            sock: posix.socket_t,
+            stop: std.atomic.Value(bool) = .init(false),
+            closed: std.atomic.Value(bool) = .init(false),
+            calls: usize = 0,
+
+            fn run(self: *@This()) void {
+                var reader = WS.ReaderNoMask.init(testing.allocator, 64 * 1024) catch return;
+                defer reader.deinit();
+                const payload = "{\"id\":1,\"method\":\"Target.getTargets\",\"params\":{}}";
+                var frame: [128]u8 = undefined;
+                frame[0] = 0x81;
+                frame[1] = 0x80 | @as(u8, @intCast(payload.len));
+                frame[2..6].* = .{ 0, 0, 0, 0 };
+                @memcpy(frame[6..][0..payload.len], payload);
+                const msg_bytes = frame[0 .. 6 + payload.len];
+
+                while (!self.stop.load(.acquire)) {
+                    for (0..8) |_| {
+                        sys_net.writeAll(self.sock, msg_bytes) catch {
+                            self.closed.store(true, .release);
+                            return;
+                        };
+                    }
+                    var got: usize = 0;
+                    while (got < 8 and !self.stop.load(.acquire)) {
+                        if (reader.next() catch {
+                            self.closed.store(true, .release);
+                            return;
+                        }) |msg| {
+                            if (msg.type == .close) {
+                                self.closed.store(true, .release);
+                                return;
+                            }
+                            if (msg.type == .text) {
+                                got += 1;
+                                self.calls += 1;
+                            }
+                            continue;
+                        }
+                        reader.compact();
+                        var pfd = [_]posix.pollfd{.{ .fd = self.sock, .events = posix.POLL.IN, .revents = 0 }};
+                        const r = posix.poll(&pfd, 50) catch {
+                            self.closed.store(true, .release);
+                            return;
+                        };
+                        if (r == 0) continue;
+                        const n = posix.read(self.sock, reader.readBuf()) catch |err| switch (err) {
+                            error.WouldBlock => continue,
+                            else => {
+                                self.closed.store(true, .release);
+                                return;
+                            },
+                        };
+                        if (n == 0) {
+                            self.closed.store(true, .release);
+                            return;
+                        }
+                        reader.len += n;
+                    }
+                }
+            }
+        };
+
+        var poller: Poller = .{ .sock = a.socket };
+        const thread = try std.Thread.spawn(.{}, Poller.run, .{&poller});
+        const run_end = lp.datetime.milliTimestamp(.boot) + 4_000;
+        while (lp.datetime.milliTimestamp(.boot) < run_end and !poller.closed.load(.acquire)) {
+            lt.turn();
+        }
+        poller.stop.store(true, .release);
+        thread.join();
+
+        try testing.expect(poller.calls > 0);
+        try testing.expectEqual(false, poller.closed.load(.acquire));
+    }
+}
