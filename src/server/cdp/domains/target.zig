@@ -422,9 +422,19 @@ fn detachFromTarget(cmd: *CDP.Command) !void {
     };
     const params = (try cmd.params(Params)) orelse Params{};
 
-    // A browser session's detach ends its scope. The other browser sessions
-    // and the root keep theirs.
     if (params.sessionId) |session_id| {
+        // As Chrome's first tab, which the placeholder stands for: its next
+        // setAutoAttach attaches it again.
+        if (cmd.cdp.startup_target == .attached and std.mem.eql(u8, session_id, "STARTUP")) {
+            cmd.cdp.startup_target = .none;
+            try cmd.sendEvent("Target.detachedFromTarget", .{
+                .targetId = startup_target_id,
+                .sessionId = "STARTUP",
+            }, .{});
+            return cmd.sendResult(null, .{});
+        }
+        // A browser session's detach ends its scope. The other browser
+        // sessions and the root keep theirs.
         if (cmd.cdp.findBrowserSession(session_id)) |i| {
             const scope_id = cmd.cdp.browser_sessions.orderedRemove(i).id;
             if (cmd.browser_context) |bc| {
