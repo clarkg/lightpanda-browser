@@ -411,12 +411,10 @@ fn sendMessageToTarget(cmd: *CDP.Command) !void {
         sessionId: []const u8,
     })) orelse return error.InvalidParams;
 
-    const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
-    if (bc.targets.items.len == 0) {
-        return error.TargetNotLoaded;
-    }
+    // As in Chrome. With no browser context, no session exists.
+    const bc = cmd.browser_context orelse return cmd.sendError(-32602, "No session with given id", .{});
     if (bc.attached_sessions.contains(params.sessionId) == false) {
-        return error.UnknownSessionId;
+        return cmd.sendError(-32602, "No session with given id", .{});
     }
 
     var aw = std.Io.Writer.Allocating.init(cmd.arena);
@@ -477,7 +475,9 @@ fn detachFromTarget(cmd: *CDP.Command) !void {
     };
 
     if (requested_session_id) |requested| {
-        const session = bc.attached_sessions.get(requested) orelse return error.UnknownSessionId;
+        const session = bc.attached_sessions.get(requested) orelse {
+            return cmd.sendError(-32602, "No session with given id", .{});
+        };
         const session_id = session.id;
         const parent_id = session.parent_id;
 
