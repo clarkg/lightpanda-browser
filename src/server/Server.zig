@@ -5674,6 +5674,68 @@ test "server: waits on clients that stop reading don't trip the watchdog" {
     version.?.deinit();
 }
 
+// The watchdog doesn't count the worker's waits on a client's socket, but it
+// still counts the page JS before and after each one. A script that spins
+// longer in all than the watchdog allows, logging between spins to a client
+// whose socket each message overfills, is ended as one that never logs is.
+test "server: a script that logs to a client between spins still trips the watchdog" {
+    const app = testing.test_app;
+    const saved = app.watchdog;
+    app.watchdog = .init(1_000);
+    try app.watchdog.start();
+    defer {
+        app.watchdog.deinit();
+        app.watchdog = saved;
+    }
+
+    var lt = try LoopTest.init();
+    defer lt.deinit();
+    var browser = try lt.postBrowser("");
+    var b = try LoopClient.rejoin(&lt, browser.path());
+    defer b.deinit();
+    var page = try b.newPage(test_page);
+    try b.waitLoaded(page.session());
+
+    var reader = try LoopClient.open(&lt, browser.path());
+    defer reader.deinit();
+    const small = std.mem.toBytes(@as(c_int, 64 * 1024));
+    try posix.setsockopt(reader.socket, posix.SOL.SOCKET, posix.SO.RCVBUF, &small);
+    var page_r = page;
+    try reader.attach(&page_r);
+    (try reader.command("Runtime.enable", "{}", page_r.session())).deinit();
+
+    // From here a thread takes what the reader is sent, as fast as it can.
+    const draining = try std.Thread.spawn(.{}, drainSocket, .{reader.socket});
+    defer draining.join();
+    defer sys_net.shutdown(reader.socket, .both) catch {};
+
+    // 8 spins of 400 ms, 3.2 s of JS in all, each followed by a message larger
+    // than the reader's socket holds.
+    const spinning = try b.sendCommand("Runtime.evaluate", "{\"expression\":\"for (let i = 0; i < 8; i++) { const end = Date.now() + 400; while (Date.now() < end); console.log('x'.repeat(8 << 20)); } 8\"}", page.session());
+    const reply = try b.replyWithin(spinning, 15_000);
+    defer if (reply) |r| r.deinit();
+    const finished = blk: {
+        const result = (reply orelse break :blk false).value.object.get("result") orelse break :blk false;
+        const value = result.object.get("result").?.object.get("value") orelse break :blk false;
+        break :blk value == .integer and value.integer == 8;
+    };
+    try testing.expectEqual(false, finished);
+}
+
+// Reads `socket`, as fast as it can, until it ends.
+fn drainSocket(socket: posix.socket_t) void {
+    var buf: [64 * 1024]u8 = undefined;
+    while (true) {
+        const n = posix.read(socket, &buf) catch |err| switch (err) {
+            error.WouldBlock => continue,
+            else => return,
+        };
+        if (n == 0) {
+            return;
+        }
+    }
+}
+
 // A command that waits, here LP.waitUntil, keeps serving the inbox while it
 // runs, other clients' commands included. A teardown there would free what
 // that command holds: B's Target.disposeBrowserContext frees the session A's

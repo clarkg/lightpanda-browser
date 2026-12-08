@@ -277,3 +277,31 @@ test "Watchdog: no native report once the script report has been logged" {
     watchdog.scan(now + 9_000);
     try testing.expectEqual(false, entry.native_reported);
 }
+
+test "Watchdog: a wait doesn't count toward a stall, the JS before it does" {
+    const frame = try testing.createFrame();
+    defer testing.test_session.closeAllPages();
+
+    const env = frame.js.env;
+    defer env.cancelTerminate();
+
+    var watchdog = Watchdog.init(1_000);
+    var heartbeat: Heartbeat = .{};
+    var entry: Entry = .{ .env = env, .heartbeat = &heartbeat };
+    watchdog.register(&entry);
+    defer watchdog.unregister(&entry);
+
+    // 800 ms of JS, a 200 ms wait, then 400 ms more JS: 1.2 s of JS in all.
+    heartbeat.last_activity.store(lp.datetime.milliTimestamp(.boot) - 800, .release);
+    heartbeat.enterWait();
+    try lp.io.sleep(.fromMilliseconds(200), .awake);
+    heartbeat.exitWait();
+    watchdog.scan(lp.datetime.milliTimestamp(.boot) + 400);
+    try testing.expectEqual(true, entry.fired);
+
+    // A wait leaves a disarmed heartbeat disarmed.
+    heartbeat.disarm();
+    heartbeat.enterWait();
+    heartbeat.exitWait();
+    try testing.expectEqual(0, heartbeat.last_activity.load(.acquire));
+}
