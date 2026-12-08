@@ -2168,6 +2168,30 @@ test "cdp.target: a page session's discovery is its own" {
     try std.testing.expectEqualStrings(try testing.arena_allocator.print("SID-1+{s}", .{t1}), try discoveryLog(&ctx, mark));
 }
 
+// BrowserContext.endScope marks every session it ends detached, then detaches
+// them one by one. A detach hands on the requests paused at its session,
+// which can send events while the sessions after it are still listed. A
+// session whose detach began gets nothing, discovery events included, as
+// Target.sessionsWith already ensures for the page domains.
+test "cdp.target: a session whose detach began gets no discovery event" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try ctx.loadBrowserContext(.{});
+    try ctx.processMessage(.{ .id = 1, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
+    const t0 = &bc.targets.items[0].target_id.?;
+    try ctx.processMessage(.{ .id = 2, .method = "Target.attachToTarget", .params = .{ .targetId = t0 } });
+    try ctx.processMessage(.{ .id = 3, .method = "Target.attachToTarget", .params = .{ .targetId = t0 } });
+    try ctx.processMessage(.{ .id = 4, .method = "Target.setDiscoverTargets", .sessionId = "SID-1", .params = .{ .discover = true } });
+    try ctx.processMessage(.{ .id = 5, .method = "Target.setDiscoverTargets", .sessionId = "SID-2", .params = .{ .discover = true } });
+
+    // where endScope leaves SID-2 while SID-1's detach runs
+    bc.attached_sessions.get("SID-2").?.state = .detached;
+    const mark = try sentCount(&ctx);
+    try ctx.processMessage(.{ .id = 6, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
+    const t1 = &bc.targets.items[1].target_id.?;
+    try std.testing.expectEqualStrings(try testing.arena_allocator.print("SID-1+{s}", .{t1}), try discoveryLog(&ctx, mark));
+}
+
 // Inspector.detached, Target.detachedFromTarget and Target.targetDestroyed
 // sent from message `from` on, one line each: the envelope ("root" or the
 // session the event was sent on), the method, and its session or target if
