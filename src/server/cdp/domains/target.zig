@@ -1039,6 +1039,27 @@ test "cdp.target: a detached session's id is not given again" {
     try ctx.expectSentError(-32001, "Unknown sessionId", .{ .id = 7 });
 }
 
+// A session's id lives in the session, so attach and detach churn, as from a
+// client that reconnects all day, grows no arena that outlives it.
+test "cdp.target: attaching and detaching sessions grows no arena" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    _ = try ctx.loadBrowserContext(.{ .id = "BID-9", .target_id = "TID-000000000B".* });
+    const cdp = ctx.cdp();
+    const capacity = cdp.browser_context_arena.queryCapacity();
+
+    for (0..2000) |i| {
+        const n: i64 = @intCast(i);
+        try ctx.processMessage(.{ .id = 2 * n, .method = "Target.attachToTarget", .params = .{ .targetId = "TID-000000000B" } });
+        const session_id = (try testing.sentResult(&ctx, 2 * n)).get("sessionId").?.string;
+        try ctx.processMessage(.{ .id = 2 * n + 1, .method = "Target.detachFromTarget", .params = .{ .sessionId = session_id } });
+        cdp.reap();
+        ctx.received.clearRetainingCapacity();
+        ctx.received_raw.clearRetainingCapacity();
+    }
+    try std.testing.expectEqual(capacity, cdp.browser_context_arena.queryCapacity());
+}
+
 test "cdp.target: closeTarget" {
     var ctx = try testing.context();
     defer ctx.deinit();
