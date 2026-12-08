@@ -107,9 +107,8 @@ streams: @import("domains/io.zig").Streams,
 pub const Kind = enum { private, shared };
 
 // The clients a shared browser takes at once (the loop counts a link until
-// the worker hands it back). One: a client can leave and another join, but
-// two can't share the browser yet.
-pub const MAX_CLIENTS = 1;
+// the worker hands it back). A constant, with no flag.
+pub const MAX_CLIENTS = 16;
 
 // What Chrome keeps per scope: a client's root, and each browser session.
 // A page session has no child targets here, so it has no auto-attach, but it

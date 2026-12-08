@@ -898,7 +898,7 @@ fn dropWebSocket(self: *Server, link: *Link, err: ?anyerror, notify: bool) void 
 fn lastClientLeft(self: *Server, worker: *Worker) void {
     if (worker.close_on_last_disconnect) {
         // decided here on the loop, so no join can race it: one before this
-        // got 503, one after gets 404
+        // is a client, so this isn't the last leave, and one after gets 404
         return self.quitSession(worker);
     }
     self.markIdle(worker, lp.datetime.milliTimestamp(.boot));
@@ -1378,11 +1378,10 @@ pub const Worker = struct {
 
     // The WebSocket connections, of Link.server_node, from the loop taking
     // one until the worker hands it back. Empty for an HTTP session or a
-    // shared CDP browser between connections. At most one today: a private
-    // CDP worker is born with its link and refuses another (Driver.onLink),
-    // an HTTP session takes a new one only once the last is back
-    // (http.upgradeSession), and a shared CDP browser takes CDP.MAX_CLIENTS
-    // (http.joinBrowser).
+    // shared CDP browser between connections. A private CDP worker is born
+    // with its link and refuses another (Driver.onLink), an HTTP session
+    // takes a new one only once the last is back (http.upgradeSession), and
+    // a shared CDP browser takes up to CDP.MAX_CLIENTS (http.joinBrowser).
     links: DoublyLinkedList = .{},
 
     // The id /session/{id} (HTTP WebDriver) or /devtools/browser/{id} (a
@@ -5044,29 +5043,39 @@ test "server: a joinable browser stuck in page JS is reaped after its client lef
 
 // The loop decides at the drop, so a join racing the leave gets 503 (before
 // the drop) or 404 (after), never the browser that is ending.
-test "server: closeOnLastDisconnect ends a joinable browser when its client leaves" {
+// The browser ends at its last client's leave, not at its first. A join that
+// races the last leave either comes before it, and is then a client and the
+// last to leave, or after it and gets 404.
+test "server: closeOnLastDisconnect ends a joinable browser when its last client leaves" {
     var lt = try LoopTest.init();
     defer lt.deinit();
     var browser = try lt.postBrowser("{\"closeOnLastDisconnect\":true}");
 
+    var a = try LoopClient.rejoin(&lt, browser.path());
+    defer a.deinit();
+    var b = try LoopClient.open(&lt, browser.path());
+    defer b.deinit();
+    try a.sendFrame(8, "");
+    try testing.expectEqual(@as(?u16, 1000), (try a.readToEnd()).close_code);
     {
-        var a = try LoopClient.rejoin(&lt, browser.path());
-        defer a.deinit();
-        {
-            const version = try a.command("Browser.getVersion", "{}", null);
-            defer version.deinit();
-        }
-        try a.sendFrame(8, "");
-        switch (try LoopClient.tryOpen(&lt, browser.path(), "")) {
-            .open => |c| {
-                var joined = c;
-                joined.deinit();
-                return error.TestUnexpectedResult;
-            },
-            .refused => |status| try testing.expect(status == 404 or status == 503),
-        }
-        try testing.expectEqual(@as(?u16, 1000), (try a.readToEnd()).close_code);
+        const version = try b.command("Browser.getVersion", "{}", null);
+        defer version.deinit();
+        try testing.expect(version.value.object.get("result") != null);
     }
+
+    try b.sendFrame(8, "");
+    switch (try LoopClient.tryOpen(&lt, browser.path(), "")) {
+        .open => |c| {
+            var joined = c;
+            defer joined.deinit();
+            const version = try joined.command("Browser.getVersion", "{}", null);
+            version.deinit();
+            try joined.sendFrame(8, "");
+            _ = try joined.readToEnd();
+        },
+        .refused => |status| try testing.expectEqual(404, status),
+    }
+    try testing.expectEqual(@as(?u16, 1000), (try b.readToEnd()).close_code);
     try expectJoinRefused(&lt, browser.path(), "", 404);
     try lt.runUntilNoWorkers();
 }
