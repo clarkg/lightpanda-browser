@@ -476,12 +476,31 @@ pub const BrowserContext = struct {
         // Network.setExtraHTTPHeaders. They apply while the session has
         // Network on. Each name and value is its own allocation.
         extra_headers: std.ArrayList(HttpClient.Header) = .empty,
+        // Page.addScriptToEvaluateOnNewDocument, in the order added. As in
+        // Chrome, each session numbers its own from 1.
+        scripts_on_new_document: std.ArrayList(ScriptOnNewDocument) = .empty,
+        next_script_id: u32 = 1,
         // Detached: no lookup finds it and nothing is sent on it. It waits
         // in BrowserContext.detached for CDP.reap to free it.
         state: enum { live, detached } = .live,
         reap_node: std.SinglyLinkedList.Node = .{},
 
         pub const Domain = enum { console, dom, lifecycle, log, network, page, runtime, webmcp };
+
+        pub const ScriptOnNewDocument = struct {
+            identifier: u32,
+            source: []const u8,
+            // Page.addScriptToEvaluateOnNewDocument's worldName. null means the main
+            // world. A named world is seeded into every frame (see IsolatedWorld).
+            world_name: ?[]const u8,
+
+            pub fn deinit(self: ScriptOnNewDocument, allocator: Allocator) void {
+                allocator.free(self.source);
+                if (self.world_name) |name| {
+                    allocator.free(name);
+                }
+            }
+        };
 
         /// V8 -> this session. Stamp OUR id on responses and events.
         pub fn onInspectorResponse(ctx: *anyopaque, _: u32, msg: []const u8) void {
@@ -984,6 +1003,10 @@ pub const BrowserContext = struct {
             fetch_domain.cancel(state, &self.cdp.browser.http_client);
         }
         network_domain.freeExtraHeaders(self.cdp.allocator, &attached.extra_headers);
+        for (attached.scripts_on_new_document.items) |script| {
+            script.deinit(self.cdp.allocator);
+        }
+        attached.scripts_on_new_document.deinit(self.cdp.allocator);
         self.notification.unregisterAll(attached);
         attached.inspector_session.deinit();
         attached.set_child_nodes_sent.deinit(self.cdp.allocator);

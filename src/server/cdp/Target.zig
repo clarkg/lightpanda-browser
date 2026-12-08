@@ -92,14 +92,6 @@ pub const CapturedKey = struct {
     id: u32,
 };
 
-const ScriptOnNewDocument = struct {
-    identifier: u32,
-    source: []const u8,
-    // Page.addScriptToEvaluateOnNewDocument's worldName. null means the main
-    // world. A named world is seeded into every frame (see IsolatedWorld).
-    world_name: ?[]const u8,
-};
-
 bc: *BrowserContext,
 cdp: *CDP,
 session: *Session,
@@ -153,11 +145,6 @@ main_world_touched: bool = false,
 
 // Runtime.exceptionThrown's exceptionDetails.exceptionId.
 next_exception_id: u32 = 1,
-
-// Scripts registered via Page.addScriptToEvaluateOnNewDocument.
-// Evaluated in each new document after navigation completes.
-scripts_on_new_document: std.ArrayList(ScriptOnNewDocument) = .empty,
-next_script_id: u32 = 1,
 
 // Fetch pause ids are per target: each pause of a request, at any of the
 // target's sessions, gets the next one.

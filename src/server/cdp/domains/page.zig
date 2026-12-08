@@ -192,27 +192,34 @@ fn addScriptToEvaluateOnNewDocument(cmd: *CDP.Command) !void {
         runImmediately: bool = false,
     })) orelse return error.InvalidParams;
 
-    const target = try cmd.target();
-    const arena = target.arena.allocator();
+    const attached = cmd.attachedSession() orelse return error.SessionIdNotLoaded;
+    const target = attached.target;
 
     // A worldName registers the world itself.
     var world_name: ?[]const u8 = null;
     if (params.worldName) |name| {
         if (name.len > 0) {
             _ = try target.createIsolatedWorld(name, true);
-            world_name = try arena.dupe(u8, name);
+            world_name = name;
         }
     }
 
-    const script_id = target.next_script_id;
-    target.next_script_id += 1;
-
-    const source_dupe = try arena.dupe(u8, params.source);
-    try target.scripts_on_new_document.append(arena, .{
-        .identifier = script_id,
-        .source = source_dupe,
-        .world_name = world_name,
-    });
+    // The session owns its scripts: each is freed when removed, or with the
+    // session.
+    const script_id = attached.next_script_id;
+    {
+        const allocator = cmd.cdp.allocator;
+        const source = try allocator.dupe(u8, params.source);
+        errdefer allocator.free(source);
+        const world_copy: ?[]const u8 = if (world_name) |name| try allocator.dupe(u8, name) else null;
+        errdefer if (world_copy) |name| allocator.free(name);
+        try attached.scripts_on_new_document.append(allocator, .{
+            .identifier = script_id,
+            .source = source,
+            .world_name = world_copy,
+        });
+    }
+    attached.next_script_id += 1;
 
     // runImmediately: also evaluate in the current document, in the requested world.
     if (params.runImmediately) {
@@ -230,7 +237,7 @@ fn addScriptToEvaluateOnNewDocument(cmd: *CDP.Command) !void {
                 try_catch.init(&ls.local);
                 defer try_catch.deinit();
 
-                ls.local.eval(source_dupe, null) catch |err| {
+                ls.local.eval(params.source, null) catch |err| {
                     const caught = try_catch.caughtOrError(cmd.arena, err);
                     log.debug(.cdp, "script on new doc", .{ .caught = caught });
                 };
@@ -250,14 +257,17 @@ fn removeScriptToEvaluateOnNewDocument(cmd: *CDP.Command) !void {
         identifier: []const u8,
     })) orelse return error.InvalidParams;
 
-    const target = try cmd.target();
+    // An identifier names one of the session's own scripts, as in Chrome.
+    const attached = cmd.attachedSession() orelse return cmd.sendResult(null, .{});
 
-    const target_id = std.fmt.parseInt(u32, params.identifier, 10) catch
+    const script_id = std.fmt.parseInt(u32, params.identifier, 10) catch
         return cmd.sendResult(null, .{});
 
-    for (target.scripts_on_new_document.items, 0..) |script, i| {
-        if (script.identifier == target_id) {
-            _ = target.scripts_on_new_document.orderedRemove(i);
+    const scripts = &attached.scripts_on_new_document;
+    for (scripts.items, 0..) |script, i| {
+        if (script.identifier == script_id) {
+            _ = scripts.orderedRemove(i);
+            script.deinit(cmd.cdp.allocator);
             break;
         }
     }
@@ -830,13 +840,26 @@ pub fn frameNavigated(arena: Allocator, target: *CDP.Target, event: *const Notif
             is_root_frame,
         );
     }
+    // The target's sessions, in attach order. As in Chrome, their init scripts
+    // run in that order, each session's in the order it added them. A script
+    // can start a sync wait in which a session detaches. Phase 1 of a detach
+    // frees nothing, so this list stays valid while the scripts run.
+    var sessions: std.ArrayList(*CDP.BrowserContext.AttachedSession) = .empty;
+    for (target.bc.attached_sessions.values()) |attached| {
+        if (attached.target == target) {
+            try sessions.append(arena, attached);
+        }
+    }
+
     // A worldName preload script seeds its world into every frame. This is the
     // only way for a world to reach a frame besides the explicit Page.createIsolatedWorld.
-    for (target.scripts_on_new_document.items) |script| {
-        const world = target.findIsolatedWorld(script.world_name orelse continue) orelse continue;
-        world.seed(frame._frame_id) catch |err| {
-            log.warn(.cdp, "isolated world seed", .{ .err = err, .world = world.name, .frame_id = frame._frame_id });
-        };
+    for (sessions.items) |attached| {
+        for (attached.scripts_on_new_document.items) |script| {
+            const world = target.findIsolatedWorld(script.world_name orelse continue) orelse continue;
+            world.seed(frame._frame_id) catch |err| {
+                log.warn(.cdp, "isolated world seed", .{ .err = err, .world = world.name, .frame_id = frame._frame_id });
+            };
+        }
     }
 
     // Every world seeded into this frame gets a context, rebuilt on each
@@ -873,24 +896,29 @@ pub fn frameNavigated(arena: Allocator, target: *CDP.Target, event: *const Notif
     // Must run after the execution context is created but before the client
     // receives frameNavigated/loadEventFired so polyfills are available for
     // subsequent CDP commands.
-    for (target.scripts_on_new_document.items) |script| {
-        const js_context = if (script.world_name) |name| blk: {
-            const world = target.findIsolatedWorld(name) orelse continue;
-            break :blk world.contextFor(frame) orelse continue;
-        } else frame.js;
+    for (sessions.items) |attached| {
+        for (attached.scripts_on_new_document.items) |script| {
+            if (attached.state == .detached) {
+                break;
+            }
+            const js_context = if (script.world_name) |name| blk: {
+                const world = target.findIsolatedWorld(name) orelse continue;
+                break :blk world.contextFor(frame) orelse continue;
+            } else frame.js;
 
-        var ls: js.Local.Scope = undefined;
-        js_context.localScope(&ls);
-        defer ls.deinit();
+            var ls: js.Local.Scope = undefined;
+            js_context.localScope(&ls);
+            defer ls.deinit();
 
-        var try_catch: lp.js.TryCatch = undefined;
-        try_catch.init(&ls.local);
-        defer try_catch.deinit();
+            var try_catch: lp.js.TryCatch = undefined;
+            try_catch.init(&ls.local);
+            defer try_catch.deinit();
 
-        ls.local.eval(script.source, null) catch |err| {
-            const caught = try_catch.caughtOrError(arena, err);
-            log.debug(.cdp, "script on new doc", .{ .caught = caught });
-        };
+            ls.local.eval(script.source, null) catch |err| {
+                const caught = try_catch.caughtOrError(arena, err);
+                log.debug(.cdp, "script on new doc", .{ .caught = caught });
+            };
+        }
     }
 
     // The DOM.documentUpdated event must be send after the frameNavigated one.
